@@ -1,12 +1,35 @@
+<p align="center">
+  <img src="docs/assets/banner.png" alt="cargo-unkernel: Run aarch64 Linux Rust tests on a real Linux kernel with no Docker or VM" width="880">
+</p>
+
+<p align="center"><strong>Run aarch64 Linux Rust tests on a real Linux kernel with no Docker or VM</strong></p>
+
+<p align="center">
+  <a href="https://crates.io/crates/cargo-unkernel"><img src="https://img.shields.io/crates/v/cargo-unkernel" alt="crates.io"></a>
+  <a href="https://github.com/conao3/cargo-unkernel/releases"><img src="https://img.shields.io/github/v/release/conao3/cargo-unkernel" alt="GitHub Release"></a>
+  <a href="https://github.com/conao3/cargo-unkernel/actions/workflows/ci.yml"><img src="https://github.com/conao3/cargo-unkernel/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/cargo-unkernel" alt="License: Apache-2.0"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-edition%202024-orange" alt="Rust edition 2024"></a>
+  <a href="https://github.com/conao3/cargo-unkernel/stargazers"><img src="https://img.shields.io/github/stars/conao3/cargo-unkernel?style=flat" alt="GitHub stars"></a>
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick Start</a> |
+  <a href="#features">Features</a> |
+  <a href="#subcommands">Subcommands</a> |
+  <a href="#notes--differences-from-native-execution">Notes</a> |
+  <a href="#licensing">Licensing</a>
+</p>
+
 # cargo-unkernel
 
-Run Linux `aarch64` Cargo binaries and tests (`aarch64-unknown-linux-musl` and `aarch64-unknown-linux-gnu`) inside a real Linux 7.x kernel powered by [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) — with **no Docker, no VM, no KVM, no WSL2, and no root**.
+Run Linux `aarch64` Cargo binaries and tests (`aarch64-unknown-linux-musl` and `aarch64-unknown-linux-gnu`) inside a real Linux kernel powered by [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs), with **no Docker, no VM, no KVM, no WSL2, and no root**.
 
 ## Quick Start
 
 ### Option 1: Zero-config Cargo wrapper (recommended)
 
-Install the Rust target once and run `cargo unkernel test` directly — no `.cargo/config.toml` edits required:
+Install the Rust target once and run `cargo unkernel test` directly, with no `.cargo/config.toml` edits required:
 
 ```bash
 cargo install --locked cargo-unkernel
@@ -47,11 +70,11 @@ cargo unkernel doctor
 
 ## Features
 
-- **Zero-infrastructure real Linux 7.x kernel:** Boots Linux in Wasmtime via `unkernel-rs` across Linux, macOS, and Windows.
+- **Zero-infrastructure real Linux kernel:** Boots Linux in Wasmtime via `unkernel-rs` across Linux, macOS, and Windows.
 - **Fast repeat runs via `.ukram` live-RAM snapshots & ephemeral session server:**
   - Standalone runner mode automatically caches clean base `.ukram` snapshots under `~/.cache/unkernel-rs/cargo-unkernel/snapshots/` (with single-flight file locking and `0700`/`0600` permissions) and restores via `kw_resume`.
   - `cargo unkernel test` / `bench` / `nextest` runs an in-process session server sharing a warm VM (`--isolation session`, default) or restoring fresh VMs from in-memory RAM snapshots (`--isolation binary`).
-- **Auto distro detection (`--distro auto`, default):** Inspects ELF `PT_INTERP` before booting — static/musl binaries run on Alpine (default 256 MiB), glibc (`ld-linux-aarch64`) binaries automatically select Debian (default 384 MiB), and `--glibc` targets `aarch64-unknown-linux-gnu`.
+- **Auto distro detection (`--distro auto`, default):** Inspects ELF `PT_INTERP` before booting. Static/musl binaries run on Alpine (default 256 MiB), glibc (`ld-linux-aarch64`) binaries automatically select Debian (default 384 MiB), and `--glibc` targets `aarch64-unknown-linux-gnu`.
 - **Cargo-friendly workspace & path mapping:** Uses `cargo metadata` (in wrapper mode) or nearest-workspace discovery, mirrors safe Unix paths so compile-time `env!("CARGO_MANIFEST_DIR")` and `env!("CARGO_BIN_EXE_*")` work seamlessly, ensures writable `CARGO_TARGET_TMPDIR`, and filters/rewrites `LD_LIBRARY_PATH` and `CARGO_*` runtime variables.
 - **Controlled isolation & opt-ins:**
   - Network is **air-gapped by default** (`--net` / `--allow-host <domain>` to opt in).
@@ -60,17 +83,17 @@ cargo unkernel doctor
 
 ## Subcommands
 
-- `cargo unkernel test [OPTS] [CARGO_ARGS...]` — Build and run `cargo test` with warm session server.
-- `cargo unkernel run [OPTS] [CARGO_ARGS...]` — Build and run `cargo run` inside unkernel.
-- `cargo unkernel build [OPTS] [CARGO_ARGS...]` — Cross-compile using the resolved linker (`rust-lld` / `cargo-zigbuild` / cross-gcc).
-- `cargo unkernel bench [OPTS] [CARGO_ARGS...]` — Build and run `cargo bench`.
-- `cargo unkernel nextest [OPTS] [NEXTEST_ARGS...]` — Run `cargo nextest` with the warm session server.
-- `cargo-unkernel [OPTS] <BINARY> [ARGS...]` / `cargo unkernel runner [OPTS] <BINARY> [ARGS...]` — Direct Cargo runner invocation (all args after `<BINARY>` forwarded verbatim).
-- `cargo unkernel warm [--distro alpine|debian|all|none]` — Pre-download artifacts and create `.ukram` snapshots.
-- `cargo unkernel cache status | clean` — Inspect or clean cached `.ukram` snapshots.
-- `cargo unkernel exec [OPTS] -- <CMD> [ARGS...]` — Run an ad-hoc command in the mounted workspace.
-- `cargo unkernel init [--write] [--glibc]` — Print or write `.cargo/config.toml` runner config.
-- `cargo unkernel doctor` — Diagnose targets, linkers, `$HOME` `.cwasm` key permissions, and cache state.
+- `cargo unkernel test [OPTS] [CARGO_ARGS...]`: Build and run `cargo test` with warm session server.
+- `cargo unkernel run [OPTS] [CARGO_ARGS...]`: Build and run `cargo run` inside unkernel.
+- `cargo unkernel build [OPTS] [CARGO_ARGS...]`: Cross-compile using the resolved linker (`rust-lld` / `cargo-zigbuild` / cross-gcc).
+- `cargo unkernel bench [OPTS] [CARGO_ARGS...]`: Build and run `cargo bench`.
+- `cargo unkernel nextest [OPTS] [NEXTEST_ARGS...]`: Run `cargo nextest` with the warm session server.
+- `cargo-unkernel [OPTS] <BINARY> [ARGS...]` / `cargo unkernel runner [OPTS] <BINARY> [ARGS...]`: Direct Cargo runner invocation (all args after `<BINARY>` forwarded verbatim).
+- `cargo unkernel warm [--distro alpine|debian|all|none]`: Pre-download artifacts and create `.ukram` snapshots.
+- `cargo unkernel cache status | clean`: Inspect or clean cached `.ukram` snapshots.
+- `cargo unkernel exec [OPTS] -- <CMD> [ARGS...]`: Run an ad-hoc command in the mounted workspace.
+- `cargo unkernel init [--write] [--glibc]`: Print or write `.cargo/config.toml` runner config.
+- `cargo unkernel doctor`: Diagnose targets, linkers, `$HOME` `.cwasm` key permissions, and cache state.
 
 ## Notes & Differences from Native Execution
 
@@ -82,10 +105,10 @@ cargo unkernel doctor
 
 ## Licensing
 
-`cargo-unkernel` is dual-licensed under **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)).
+`cargo-unkernel` is licensed under **Apache-2.0** ([LICENSE](LICENSE)).
 
-`cargo-unkernel` does **not** bundle `unkernel.wasm` or Linux distribution images. At runtime, `unkernel-rs` downloads and SHA-256 verifies upstream artifacts into the user's local cache directory (`~/.cache/unkernel-rs`):
+`cargo-unkernel` doesn't bundle `unkernel.wasm` or Linux distribution images. At runtime, `unkernel-rs` downloads and SHA-256 verifies upstream artifacts into the user's local cache directory (`~/.cache/unkernel-rs`):
 
-- `unkernel.wasm` (Linux 7.x kernel) is licensed under **GPL-2.0-only** (`pithings/unkernel`).
+- `unkernel.wasm` (Linux kernel) is licensed under **GPL-2.0-only** (`pithings/unkernel`).
 - Distribution images (`alpine.erofs`, `debian.erofs`) remain under their respective upstream package licenses.
 - Cached `.ukram` live-RAM snapshots live strictly in the local user cache directory and must not be redistributed without complying with the applicable upstream GPL-2.0 / distribution license terms.
