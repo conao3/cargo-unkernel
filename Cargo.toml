@@ -1,0 +1,33 @@
+[package]
+name = "cargo-unkernel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Naoya Yamashita <conao3@gmail.com>"]
+description = "Cargo runner to execute aarch64 Linux binaries and tests inside a real Linux 7.x kernel via unkernel-rs (no Docker, no VM, no KVM)"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["cargo", "runner", "linux", "unkernel", "wasm"]
+categories = ["development-tools::cargo-plugins", "development-tools::testing", "virtualization"]
+exclude = ["examples/linux-e2e"]
+
+[[bin]]
+name = "cargo-unkernel"
+path = "src/main.rs"
+
+[lib]
+name = "cargo_unkernel"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive", "env"] }
+sha2 = "0.10"
+unkernel-rs = "0.11.3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

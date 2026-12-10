@@ -1,0 +1,5 @@
+# Configure Cargo to build and execute aarch64-unknown-linux-musl binaries inside unkernel.
+# `rust-lld` ships with rustc and links pure-Rust static musl binaries with zero extra tools.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+runner = "cargo-unkernel"
