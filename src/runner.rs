@@ -384,7 +384,7 @@ fn stage_non_unix_exec_with_dir(
     stage_dir: &str,
     guest_binary: &str,
     args: &[String],
-    guest_env: &mut [(String, String)],
+    guest_env: &mut std::collections::BTreeMap<String, String>,
 ) -> (String, Vec<String>) {
     let main_dst = format!("{stage_dir}/{}", safe_stage_filename(guest_binary, "bin"));
     let mut extra_bins: Vec<(String, String)> = Vec::new();
@@ -419,7 +419,7 @@ fn stage_non_unix_exec_with_dir(
 fn stage_non_unix_exec(
     guest_binary: &str,
     args: &[String],
-    guest_env: &mut [(String, String)],
+    guest_env: &mut std::collections::BTreeMap<String, String>,
 ) -> (String, Vec<String>) {
     let mut rand_bytes = [0u8; 4];
     let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand_bytes);
@@ -675,7 +675,7 @@ mod tests {
 
     #[test]
     fn non_unix_staging_rewrites_cargo_and_nextest_bin_exe_and_preserves_args() {
-        let mut env = vec![
+        let mut env = std::collections::BTreeMap::from([
             (
                 "CARGO_BIN_EXE_linux-e2e".to_string(),
                 "/workspace/target/aarch64-unknown-linux-musl/debug/linux-e2e".to_string(),
@@ -685,7 +685,7 @@ mod tests {
                 "/workspace/target/aarch64-unknown-linux-musl/debug/helper".to_string(),
             ),
             ("CARGO_PKG_NAME".to_string(), "linux-e2e".to_string()),
-        ];
+        ]);
         let user_args = vec!["--nocapture".to_string(), "test name".to_string()];
         let (prog, sh_args) = stage_non_unix_exec_with_dir(
             "/tmp/.cu-exec-42-deadbeef",
@@ -716,8 +716,17 @@ mod tests {
         assert_eq!(sh_args[10], "/tmp/.cu-exec-42-deadbeef/bin_1_helper");
         assert_eq!(&sh_args[11..], &["--nocapture", "test name"]);
 
-        assert_eq!(env[0].1, "/tmp/.cu-exec-42-deadbeef/bin_0_linux-e2e");
-        assert_eq!(env[1].1, "/tmp/.cu-exec-42-deadbeef/bin_1_helper");
-        assert_eq!(env[2].1, "linux-e2e");
+        assert_eq!(
+            env.get("CARGO_BIN_EXE_linux-e2e").map(String::as_str),
+            Some("/tmp/.cu-exec-42-deadbeef/bin_0_linux-e2e")
+        );
+        assert_eq!(
+            env.get("NEXTEST_BIN_EXE_helper").map(String::as_str),
+            Some("/tmp/.cu-exec-42-deadbeef/bin_1_helper")
+        );
+        assert_eq!(
+            env.get("CARGO_PKG_NAME").map(String::as_str),
+            Some("linux-e2e")
+        );
     }
 }
