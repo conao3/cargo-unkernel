@@ -10,7 +10,7 @@ repository = "https://github.com/conao3/cargo-unkernel"
 readme = "README.md"
 keywords = ["cargo", "runner", "linux", "unkernel", "wasm"]
 categories = ["development-tools::cargo-plugins", "development-tools::testing", "virtualization"]
-exclude = ["examples/linux-e2e"]
+exclude = ["examples/linux-e2e", ".github", "flake.nix"]
 
 [[bin]]
 name = "cargo-unkernel"

@@ -28,7 +28,10 @@
             "clippy"
             "rustfmt"
           ];
-          targets = [ "aarch64-unknown-linux-musl" ];
+          targets = [
+            "aarch64-unknown-linux-musl"
+            "aarch64-unknown-linux-gnu"
+          ];
         };
       in
       {

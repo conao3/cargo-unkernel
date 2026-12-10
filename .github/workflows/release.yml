@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            pkg_fmt: tgz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: ""
+            pkg_fmt: tgz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            ext: ""
+            pkg_fmt: tgz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+            pkg_fmt: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --locked --release --target ${{ matrix.target }} --bin cargo-unkernel
+      - name: Package archive (tgz)
+        if: matrix.pkg_fmt == 'tgz'
+        shell: bash
+        run: |
+          mkdir -p dist
+          ARCHIVE="dist/cargo-unkernel-${GITHUB_REF_NAME}-${{ matrix.target }}.tgz"
+          tar -C "target/${{ matrix.target }}/release" -czf "$ARCHIVE" "cargo-unkernel${{ matrix.ext }}"
+          sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+      - name: Package archive (zip)
+        if: matrix.pkg_fmt == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $archive = "dist/cargo-unkernel-${env:GITHUB_REF_NAME}-${{ matrix.target }}.zip"
+          Compress-Archive -Path "target/${{ matrix.target }}/release/cargo-unkernel${{ matrix.ext }}" -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+          "$hash  $(Split-Path -Leaf $archive)" | Out-File -Encoding ascii "$archive.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+
+  publish-release:
+    name: Create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Combine checksums
+        run: |
+          cat artifacts/*.sha256 | sort > artifacts/SHA256SUMS.txt
+          rm -f artifacts/*.sha256
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" artifacts/* \
+            --title "cargo-unkernel ${GITHUB_REF_NAME}" \
+            --generate-notes
