@@ -471,6 +471,61 @@ fn resolve_linker(
     }
 }
 
+fn cargo_target_env_key(target: &str, suffix: &str) -> String {
+    format!(
+        "CARGO_TARGET_{}_{suffix}",
+        target.to_ascii_uppercase().replace(['-', '.'], "_")
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RunnerInjection {
+    /// Set `CARGO_TARGET_<TRIPLE>_RUNNER=<value>` (optionally prepending a directory to `PATH`).
+    /// Works seamlessly whether `.cargo/config.toml` defines `runner` as a string, an array, or not at all.
+    Env {
+        key: String,
+        value: String,
+        prepend_path: Option<PathBuf>,
+    },
+    /// Fallback for executables whose filename itself contains whitespace.
+    ConfigArg(String),
+}
+
+fn plan_runner_injection(target: &str, current_exe: &Path) -> RunnerInjection {
+    let key = cargo_target_env_key(target, "RUNNER");
+    let exe_str = current_exe.to_string_lossy();
+    if !exe_str.chars().any(char::is_whitespace) {
+        return RunnerInjection::Env {
+            key,
+            value: exe_str.into_owned(),
+            prepend_path: None,
+        };
+    }
+    if let (Some(parent), Some(file_name)) = (current_exe.parent(), current_exe.file_name()) {
+        let name = file_name.to_string_lossy();
+        if !name.is_empty() && !name.chars().any(char::is_whitespace) {
+            return RunnerInjection::Env {
+                key,
+                value: name.into_owned(),
+                prepend_path: Some(parent.to_path_buf()),
+            };
+        }
+    }
+    let quoted_target = toml_escape_string(target);
+    RunnerInjection::ConfigArg(format!(
+        "target.{quoted_target}.runner=[{}]",
+        toml_escape_string(&exe_str)
+    ))
+}
+
+fn prepend_dir_to_path_env(dir: &Path) -> Option<std::ffi::OsString> {
+    let mut paths = vec![dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(paths).ok()
+}
+
 fn toml_escape_string(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
 }
@@ -692,13 +747,26 @@ pub fn run_cargo_wrapper(
     // Quote the target key so targets containing dots (e.g. `aarch64-unknown-linux-gnu.2.36`) parse cleanly.
     let quoted_target = toml_escape_string(&target);
 
-    // Inject runner via `--config target."<triple>".runner=[...]` (space-safe on Windows/macOS).
+    // Inject runner via `CARGO_TARGET_<TRIPLE>_RUNNER` rather than `--config target.*.runner=[...]`
+    // because Cargo fails to merge an array `--config` over a string `runner = "..."` in `.cargo/config.toml`.
     if inject_build_flags && kind != CargoWrapKind::Build {
-        let runner_cfg = format!(
-            "target.{quoted_target}.runner=[{}]",
-            toml_escape_string(&current_exe.to_string_lossy())
-        );
-        cmd.args(["--config", &runner_cfg]);
+        match plan_runner_injection(&target, &current_exe) {
+            RunnerInjection::Env {
+                key,
+                value,
+                prepend_path,
+            } => {
+                cmd.env(key, value);
+                if let Some(dir) = prepend_path
+                    && let Some(joined) = prepend_dir_to_path_env(&dir)
+                {
+                    cmd.env("PATH", joined);
+                }
+            }
+            RunnerInjection::ConfigArg(runner_cfg) => {
+                cmd.args(["--config", &runner_cfg]);
+            }
+        }
     }
 
     if inject_build_flags && let Some(ref linker_path) = linker.linker_path {
@@ -888,4 +956,49 @@ pub fn run_doctor(cache_dir: Option<&Path>) -> Result<i32> {
         snaps.len()
     );
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runner_injection_uses_env_for_standard_path() {
+        let plan = plan_runner_injection(
+            "aarch64-unknown-linux-musl",
+            Path::new("/home/user/.cargo/bin/cargo-unkernel"),
+        );
+        assert_eq!(
+            plan,
+            RunnerInjection::Env {
+                key: "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER".into(),
+                value: "/home/user/.cargo/bin/cargo-unkernel".into(),
+                prepend_path: None,
+            }
+        );
+    }
+
+    #[test]
+    fn runner_injection_prepends_path_when_parent_has_spaces() {
+        let plan = plan_runner_injection(
+            "aarch64-unknown-linux-musl",
+            Path::new("/Users/John Doe/.cargo/bin/cargo-unkernel"),
+        );
+        assert_eq!(
+            plan,
+            RunnerInjection::Env {
+                key: "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER".into(),
+                value: "cargo-unkernel".into(),
+                prepend_path: Some(PathBuf::from("/Users/John Doe/.cargo/bin")),
+            }
+        );
+    }
+
+    #[test]
+    fn runner_injection_normalizes_dots_in_target_env_key() {
+        assert_eq!(
+            cargo_target_env_key("aarch64-unknown-linux-gnu.2.36", "RUNNER"),
+            "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_2_36_RUNNER"
+        );
+    }
 }

@@ -37,10 +37,21 @@ jobs:
           export PATH="$PWD/target/release:$PATH"
           cargo unkernel doctor
           cd examples/linux-e2e
+
+          set +e
           out=$(cargo unkernel test --verbose 2>&1)
+          rc=$?
+          set -e
           echo "$out"
+          test "$rc" -eq 0
           echo "$out" | grep -q "session=hit (session-shared)"
-          out_bin=$(cargo unkernel test --isolation binary --lib --verbose 2>&1)
+
+          set +e
+          out_bin=$(cargo unkernel test --isolation binary --verbose --lib 2>&1)
+          rc=$?
+          set -e
           echo "$out_bin"
+          test "$rc" -eq 0
           echo "$out_bin" | grep -q "session=hit (session-isolated)"
+
           cargo unkernel run -- --uname
