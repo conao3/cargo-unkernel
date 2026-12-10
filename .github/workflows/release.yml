@@ -44,9 +44,16 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          ARCHIVE="dist/cargo-unkernel-${GITHUB_REF_NAME}-${{ matrix.target }}.tgz"
-          tar -C "target/${{ matrix.target }}/release" -czf "$ARCHIVE" "cargo-unkernel${{ matrix.ext }}"
-          sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+          NAME="cargo-unkernel-${GITHUB_REF_NAME}-${{ matrix.target }}.tgz"
+          tar -C "target/${{ matrix.target }}/release" -czf "dist/${NAME}" "cargo-unkernel${{ matrix.ext }}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$NAME" > "${NAME}.sha256"
+            else
+              shasum -a 256 "$NAME" > "${NAME}.sha256"
+            fi
+          )
       - name: Package archive (zip)
         if: matrix.pkg_fmt == 'zip'
         shell: pwsh
