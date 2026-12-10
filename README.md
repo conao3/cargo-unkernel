@@ -1,10 +1,29 @@
 # cargo-unkernel
 
-Run `aarch64-unknown-linux-musl` Cargo binaries and tests inside a real Linux 7.x kernel powered by [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) — with **no Docker, no VM, no KVM, no WSL2, and no root**.
+Run Linux `aarch64` Cargo binaries and tests (`aarch64-unknown-linux-musl` and `aarch64-unknown-linux-gnu`) inside a real Linux 7.x kernel powered by [`unkernel-rs`](https://github.com/NJannasch/unkernel-rs) — with **no Docker, no VM, no KVM, no WSL2, and no root**.
 
 ## Quick Start
 
-Add `cargo-unkernel` as the target runner in `.cargo/config.toml`:
+### Option 1: Zero-config Cargo wrapper (recommended)
+
+Install the Rust target once and run `cargo unkernel test` directly — no `.cargo/config.toml` edits required:
+
+```bash
+cargo install --locked cargo-unkernel
+rustup target add aarch64-unknown-linux-musl
+
+cargo unkernel test
+cargo unkernel run -- --help
+```
+
+`cargo unkernel test` automatically:
+1. Resolves the linker without clobbering existing Cargo config (`rustc` sysroot `rust-lld` for pure-Rust `musl`, or `cargo-zigbuild` / cross-gcc for C `-sys` crates and `--glibc`).
+2. Starts an ephemeral in-process warm session server for the duration of the Cargo run so multi-binary test suites pay kernel/snapshot load only once (~20–30 ms per test binary instead of ~390 ms).
+3. Tears down the session VM cleanly when Cargo exits.
+
+### Option 2: `.cargo/config.toml` Cargo runner
+
+Generate or add the runner config (`cargo unkernel init --write`):
 
 ```toml
 [target.aarch64-unknown-linux-musl]
@@ -12,12 +31,9 @@ linker = "rust-lld"
 runner = "cargo-unkernel"
 ```
 
-> `rust-lld` ships with `rustc` and links pure-Rust `aarch64-unknown-linux-musl` binaries statically with no external C cross-compiler. For crates with C dependencies (`ring`, `openssl-sys`, etc.), pair with `cargo-zigbuild` or `aarch64-linux-musl-gcc`.
-
-Then run tests or binaries on macOS, Windows, or Linux directly:
+Then use standard Cargo commands directly:
 
 ```bash
-rustup target add aarch64-unknown-linux-musl
 cargo test --target aarch64-unknown-linux-musl
 cargo run --target aarch64-unknown-linux-musl -- --help
 ```
@@ -26,44 +42,43 @@ Optional warm-up before the first run (downloads and SHA-256 verifies `unkernel.
 
 ```bash
 cargo unkernel warm
+cargo unkernel doctor
 ```
 
 ## Features
 
-- **Zero-infrastructure real Linux kernel:** Boots Linux 7.x in Wasmtime via `unkernel-rs` across macOS, Windows, and Linux.
-- **Fast repeat runs via `.ukram` live-RAM snapshots:** Automatically caches a clean base VM RAM snapshot under `~/.cache/unkernel-rs/cargo-unkernel/snapshots/` and restores subsequent runs via `kw_resume` instead of cold-booting Linux every time.
-- **Cargo-friendly workspace & path mapping:** Automatically discovers the Cargo workspace root, mounts it over 9P2000.L (mirroring safe Unix paths so `env!("CARGO_MANIFEST_DIR")` and `env!("CARGO_BIN_EXE_*")` work seamlessly, falling back to `/workspace` on Windows), and rewrites path-bearing `CARGO_*` runtime variables.
-- **Live stdio streaming & accurate exit codes:** Bridges `stdin`, `stdout`, and `stderr` over `kwtty` pipes with separated streams and preserves exit codes and signal terminations (`128 + sig`).
-- **Safe defaults with explicit opt-ins:**
-  - Air-gapped networking by default (`--net` / `--allow-host <domain>` to opt in).
-  - Copy-on-Write workspace mode (`--cow` / `--show-diff` / `--commit-cow`) or read-only mode (`--ro`).
-  - Configurable RAM (`--mem`, default `256` MiB), vCPUs (`--cpus`, default `1`), hard timeout (`--timeout-ms`), and outer Linux Landlock sandbox (`--sandbox`).
-  - Controlled environment passthrough (`RUST_BACKTRACE`, `RUST_LOG`, `RUST_TEST_*`, `CARGO_PKG_*`, plus `-e KEY=VAL`, `--env-pass PREFIX_*`, or `--pass-all-env`).
-
-## Configuration
-
-Flags can be set in `.cargo/config.toml` or via `CARGO_UNKERNEL_*` environment variables:
-
-```toml
-[target.aarch64-unknown-linux-musl]
-runner = ["cargo-unkernel", "--mem", "256", "--cow"]
-```
-
-Or per invocation:
-
-```bash
-CARGO_UNKERNEL_COW=1 CARGO_UNKERNEL_VERBOSE=1 cargo test --target aarch64-unknown-linux-musl
-```
+- **Zero-infrastructure real Linux 7.x kernel:** Boots Linux in Wasmtime via `unkernel-rs` across Linux, macOS, and Windows.
+- **Fast repeat runs via `.ukram` live-RAM snapshots & ephemeral session server:**
+  - Standalone runner mode automatically caches clean base `.ukram` snapshots under `~/.cache/unkernel-rs/cargo-unkernel/snapshots/` (with single-flight file locking and `0700`/`0600` permissions) and restores via `kw_resume`.
+  - `cargo unkernel test` / `bench` / `nextest` runs an in-process session server sharing a warm VM (`--isolation session`, default) or restoring fresh VMs from in-memory RAM snapshots (`--isolation binary`).
+- **Auto distro detection (`--distro auto`, default):** Inspects ELF `PT_INTERP` before booting — static/musl binaries run on Alpine (default 256 MiB), glibc (`ld-linux-aarch64`) binaries automatically select Debian (default 384 MiB), and `--glibc` targets `aarch64-unknown-linux-gnu`.
+- **Cargo-friendly workspace & path mapping:** Uses `cargo metadata` (in wrapper mode) or nearest-workspace discovery, mirrors safe Unix paths so compile-time `env!("CARGO_MANIFEST_DIR")` and `env!("CARGO_BIN_EXE_*")` work seamlessly, ensures writable `CARGO_TARGET_TMPDIR`, and filters/rewrites `LD_LIBRARY_PATH` and `CARGO_*` runtime variables.
+- **Controlled isolation & opt-ins:**
+  - Network is **air-gapped by default** (`--net` / `--allow-host <domain>` to opt in).
+  - Workspace defaults to read-write (`--rw`, matching native `cargo test`); pass **`--cow`** (in-memory Copy-on-Write with `--show-diff` / `--commit-cow`) or **`--ro`** when you need a filesystem write boundary against host files.
+  - Supports hard timeouts (`--timeout-ms`, exits `124`), outer Linux Landlock sandboxing (`--sandbox`), and distinct runner infrastructure exit code (`125`).
 
 ## Subcommands
 
-Both `cargo-unkernel <subcmd>` and `cargo unkernel <subcmd>` are supported:
+- `cargo unkernel test [OPTS] [CARGO_ARGS...]` — Build and run `cargo test` with warm session server.
+- `cargo unkernel run [OPTS] [CARGO_ARGS...]` — Build and run `cargo run` inside unkernel.
+- `cargo unkernel build [OPTS] [CARGO_ARGS...]` — Cross-compile using the resolved linker (`rust-lld` / `cargo-zigbuild` / cross-gcc).
+- `cargo unkernel bench [OPTS] [CARGO_ARGS...]` — Build and run `cargo bench`.
+- `cargo unkernel nextest [OPTS] [NEXTEST_ARGS...]` — Run `cargo nextest` with the warm session server.
+- `cargo-unkernel [OPTS] <BINARY> [ARGS...]` / `cargo unkernel runner [OPTS] <BINARY> [ARGS...]` — Direct Cargo runner invocation (all args after `<BINARY>` forwarded verbatim).
+- `cargo unkernel warm [--distro alpine|debian|all|none]` — Pre-download artifacts and create `.ukram` snapshots.
+- `cargo unkernel cache status | clean` — Inspect or clean cached `.ukram` snapshots.
+- `cargo unkernel exec [OPTS] -- <CMD> [ARGS...]` — Run an ad-hoc command in the mounted workspace.
+- `cargo unkernel init [--write] [--glibc]` — Print or write `.cargo/config.toml` runner config.
+- `cargo unkernel doctor` — Diagnose targets, linkers, `$HOME` `.cwasm` key permissions, and cache state.
 
-- `cargo-unkernel [OPTIONS] <BINARY> [ARGS...]` — Direct Cargo runner mode (all arguments after `<BINARY>` are passed verbatim to the guest binary).
-- `cargo unkernel run [OPTIONS] <BINARY> [ARGS...]` — Explicit run subcommand.
-- `cargo unkernel warm [VM_OPTIONS]` — Pre-download artifacts and create the `.ukram` warm snapshot.
-- `cargo unkernel cache status | clean` — Inspect or remove cached `.ukram` snapshots.
-- `cargo unkernel exec [OPTIONS] -- <CMD> [ARGS...]` — Run an ad-hoc command in the mounted workspace.
+## Notes & Differences from Native Execution
+
+- **Trust boundary:** Default workspace mode is `:rw` (matching native `cargo test`), which exposes workspace files (including `.git` and `.cargo/config.toml`) read-write. Use `--cow` or `--ro` (plus `--sandbox` on Linux) for untrusted code.
+- **Background processes:** Guest background processes left running after the main test binary exits are terminated immediately on VM exit.
+- **No PTY by default:** Stdio is bridged via raw pipes (so `libtest` defaults to monochrome output unless `--color always` or `CLICOLOR_FORCE=1` is passed).
+- **Windows path mirroring:** Windows drive paths (`C:\...`) cannot be mirrored verbatim into Linux and map to `/workspace`; runtime `std::env::var("CARGO_MANIFEST_DIR")` is rewritten, while compile-time `env!("CARGO_MANIFEST_DIR")` macros bake Windows paths.
+- **Guest `/tmp` & vCPUs:** Guest `/tmp` is RAM-backed `tmpfs` (~half of `--mem`), and `--cpus` defaults to `1` (pass `--cpus 4` for parallel `libtest` execution).
 
 ## Licensing
 

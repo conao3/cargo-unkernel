@@ -63,7 +63,9 @@ pub fn inspect_binary(path: &Path) -> Result<BinaryKind> {
         let machine = u16::from_le_bytes([hdr[18], hdr[19]]);
         match machine {
             EM_AARCH64 => {
-                let interpreter = read_elf64_interp(&mut file, &hdr).ok().flatten();
+                let interpreter = read_elf64_interp(&mut file, &hdr).with_context(|| {
+                    format!("failed to parse ELF program headers in {}", path.display())
+                })?;
                 return Ok(BinaryKind::ElfAarch64 { interpreter });
             }
             EM_X86_64 => {
@@ -116,13 +118,21 @@ fn read_elf64_interp(file: &mut File, ehdr: &[u8; 64]) -> Result<Option<String>>
     let e_phentsize = u16::from_le_bytes([ehdr[54], ehdr[55]]) as usize;
     let e_phnum = u16::from_le_bytes([ehdr[56], ehdr[57]]) as usize;
 
-    if e_phoff == 0 || e_phentsize < 56 || e_phnum == 0 || e_phnum > 128 {
+    if e_phoff == 0 || e_phnum == 0 {
         return Ok(None);
     }
+    if e_phentsize < 56 {
+        bail!("invalid ELF64 program header entry size ({e_phentsize})");
+    }
+    if e_phnum > 512 {
+        bail!("unexpectedly large ELF64 program header count ({e_phnum})");
+    }
 
-    let table_len = e_phentsize.saturating_mul(e_phnum);
-    if table_len > 64 * 1024 {
-        return Ok(None);
+    let table_len = e_phentsize
+        .checked_mul(e_phnum)
+        .ok_or_else(|| anyhow::anyhow!("ELF64 program header table size overflow"))?;
+    if table_len > 256 * 1024 {
+        bail!("ELF64 program header table exceeds 256 KiB ({table_len} bytes)");
     }
 
     file.seek(SeekFrom::Start(e_phoff))?;
@@ -136,7 +146,7 @@ fn read_elf64_interp(file: &mut File, ehdr: &[u8; 64]) -> Result<Option<String>>
             let p_offset = u64::from_le_bytes(entry[8..16].try_into().unwrap());
             let p_filesz = u64::from_le_bytes(entry[32..40].try_into().unwrap()) as usize;
             if p_filesz == 0 || p_filesz > 1024 {
-                return Ok(None);
+                bail!("invalid PT_INTERP length ({p_filesz})");
             }
             file.seek(SeekFrom::Start(p_offset))?;
             let mut interp_bytes = vec![0u8; p_filesz];
@@ -149,6 +159,32 @@ fn read_elf64_interp(file: &mut File, ehdr: &[u8; 64]) -> Result<Option<String>>
         }
     }
     Ok(None)
+}
+
+/// Resolve `--distro auto` from an inspected binary.
+///
+/// - Static `aarch64` ELF, `#!` script, or `ld-musl-aarch64` -> `"alpine"`
+/// - `ld-linux-aarch64` (glibc) -> `"debian"`
+/// - Any other dynamic interpreter -> explicit error naming the interpreter
+pub fn resolve_auto_distro(kind: &BinaryKind) -> Result<&'static str> {
+    match kind {
+        BinaryKind::Script => Ok("alpine"),
+        BinaryKind::ElfAarch64 { interpreter: None } => Ok("alpine"),
+        BinaryKind::ElfAarch64 {
+            interpreter: Some(interp),
+        } => {
+            if interp.contains("ld-linux-aarch64") {
+                Ok("debian")
+            } else if interp.contains("ld-musl-aarch64") {
+                Ok("alpine")
+            } else {
+                bail!(
+                    "cannot auto-select guest distro for dynamic ELF interpreter {interp:?}; \
+                     specify --distro <alpine|debian|none> or --distro-file <path>"
+                );
+            }
+        }
+    }
 }
 
 /// Return a helpful warning message if a dynamically linked binary's interpreter
@@ -164,7 +200,7 @@ pub fn check_distro_compatibility(kind: &BinaryKind, distro: &str) -> Option<Str
     if interp.contains("ld-linux-aarch64") && (distro == "alpine" || distro == "none") {
         return Some(format!(
             "binary is dynamically linked against glibc ({interp}), which is not present in distro {distro:?}; \
-             consider using --distro debian or building static musl binaries (--target aarch64-unknown-linux-musl)"
+             consider using --distro debian (or --distro auto) or building static musl binaries (--target aarch64-unknown-linux-musl)"
         ));
     }
     if interp.contains("ld-musl-aarch64") && distro == "none" {
@@ -192,10 +228,45 @@ mod tests {
         hdr[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
         std::fs::write(&path, hdr).unwrap();
 
-        assert_eq!(
-            inspect_binary(&path).unwrap(),
-            BinaryKind::ElfAarch64 { interpreter: None }
-        );
+        let kind = inspect_binary(&path).unwrap();
+        assert_eq!(kind, BinaryKind::ElfAarch64 { interpreter: None });
+        assert_eq!(resolve_auto_distro(&kind).unwrap(), "alpine");
+    }
+
+    #[test]
+    fn resolves_glibc_and_musl_auto_distro() {
+        let glibc = BinaryKind::ElfAarch64 {
+            interpreter: Some("/lib/ld-linux-aarch64.so.1".into()),
+        };
+        assert_eq!(resolve_auto_distro(&glibc).unwrap(), "debian");
+
+        let musl = BinaryKind::ElfAarch64 {
+            interpreter: Some("/lib/ld-musl-aarch64.so.1".into()),
+        };
+        assert_eq!(resolve_auto_distro(&musl).unwrap(), "alpine");
+
+        let custom = BinaryKind::ElfAarch64 {
+            interpreter: Some("/lib/ld-custom.so.1".into()),
+        };
+        assert!(resolve_auto_distro(&custom).is_err());
+    }
+
+    #[test]
+    fn propagates_corrupt_phdr_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad");
+        let mut hdr = [0u8; 64];
+        hdr[..4].copy_from_slice(ELF_MAGIC);
+        hdr[4] = ELFCLASS64;
+        hdr[5] = ELFDATA2LSB;
+        hdr[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+        // Claim 1 phdr at offset 64, but file ends at 64.
+        hdr[32..40].copy_from_slice(&64u64.to_le_bytes());
+        hdr[54..56].copy_from_slice(&56u16.to_le_bytes());
+        hdr[56..58].copy_from_slice(&1u16.to_le_bytes());
+        std::fs::write(&path, hdr).unwrap();
+
+        assert!(inspect_binary(&path).is_err());
     }
 
     #[test]

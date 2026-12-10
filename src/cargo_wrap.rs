@@ -1,0 +1,828 @@
+//! Zero-config `cargo unkernel test | run | build | bench | nextest | init | doctor` wrapper.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, anyhow, bail};
+use unkernel_rs::{MountSpec, VmConfig, default_cache_dir};
+
+use crate::cli::{CARGO_UNKERNEL_OPTS_ENV, CargoWrapKind, LinkerChoice, WrapperOptions};
+use crate::paths::canonicalize_best_effort;
+use crate::session::{
+    SESSION_ADDR_ENV, SESSION_TOKEN_ENV, SESSION_VERSION_ENV, SessionServerHandle,
+    build_session_mounts,
+};
+use crate::snapshot::{SnapshotOptions, can_use_snapshot, list_snapshots, snapshot_cache_dir};
+
+pub const DEFAULT_MUSL_TARGET: &str = "aarch64-unknown-linux-musl";
+pub const DEFAULT_GNU_TARGET: &str = "aarch64-unknown-linux-gnu";
+/// Pin glibc version when using Zig for Debian 13 (`debian.erofs`) compatibility.
+const ZIG_GNU_GLIBC_VERSION: &str = "2.36";
+
+/// Ground-truth env vars exported by the wrapper for the invoked `cargo-unkernel` runner.
+pub const WORKSPACE_ROOT_ENV: &str = "CARGO_UNKERNEL_WORKSPACE_ROOT";
+pub const TARGET_DIR_ENV: &str = "CARGO_UNKERNEL_TARGET_DIR";
+
+#[derive(Debug, Clone)]
+struct CargoMetadataInfo {
+    workspace_root: PathBuf,
+    target_directory: PathBuf,
+    has_c_links_dep: bool,
+}
+
+fn find_in_path(program: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let cand = dir.join(program);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        #[cfg(windows)]
+        {
+            let cand_exe = dir.join(format!("{program}.exe"));
+            if cand_exe.is_file() {
+                return Some(cand_exe);
+            }
+        }
+    }
+    None
+}
+
+fn rustc_sysroot() -> Result<PathBuf> {
+    let out = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .context("failed to run `rustc --print sysroot`")?;
+    if !out.status.success() {
+        bail!(
+            "`rustc --print sysroot` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+fn rustc_host_triple() -> Result<String> {
+    let out = Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .context("failed to run `rustc -vV`")?;
+    if !out.status.success() {
+        bail!("`rustc -vV` failed");
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(host) = line.strip_prefix("host:") {
+            return Ok(host.trim().to_string());
+        }
+    }
+    bail!("could not parse host triple from `rustc -vV`")
+}
+
+fn target_stdlib_installed(sysroot: &Path, target: &str) -> bool {
+    sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(target)
+        .join("lib")
+        .is_dir()
+}
+
+fn find_sysroot_rust_lld(sysroot: &Path, host_triple: &str) -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) {
+        "rust-lld.exe"
+    } else {
+        "rust-lld"
+    };
+    let direct = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(host_triple)
+        .join("bin")
+        .join(bin_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let gcc_ld = sysroot
+        .join("lib")
+        .join("rustlib")
+        .join(host_triple)
+        .join("bin")
+        .join("gcc-ld")
+        .join(if cfg!(windows) {
+            "ld.lld.exe"
+        } else {
+            "ld.lld"
+        });
+    if gcc_ld.is_file() {
+        return Some(gcc_ld);
+    }
+    find_in_path("rust-lld")
+}
+
+fn read_cargo_metadata() -> Option<CargoMetadataInfo> {
+    let out = Command::new("cargo")
+        .args(["metadata", "--format-version", "1"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let workspace_root = PathBuf::from(val.get("workspace_root")?.as_str()?);
+    let target_directory = PathBuf::from(val.get("target_directory")?.as_str()?);
+    let has_c_links_dep = val
+        .get("packages")
+        .and_then(|p| p.as_array())
+        .map(|pkgs| {
+            pkgs.iter().any(|pkg| {
+                pkg.get("links").and_then(|l| l.as_str()).is_some()
+                    || pkg
+                        .get("dependencies")
+                        .and_then(|d| d.as_array())
+                        .is_some_and(|deps| {
+                            deps.iter().any(|dep| {
+                                dep.get("kind").and_then(|k| k.as_str()) == Some("build")
+                                    && dep.get("name").and_then(|n| n.as_str()) == Some("cc")
+                            })
+                        })
+            })
+        })
+        .unwrap_or(false);
+    Some(CargoMetadataInfo {
+        workspace_root,
+        target_directory,
+        has_c_links_dep,
+    })
+}
+
+fn user_configured_linker(target: &str, start_dir: &Path) -> bool {
+    let env_key = format!(
+        "CARGO_TARGET_{}_LINKER",
+        target.to_ascii_uppercase().replace('-', "_")
+    );
+    if std::env::var_os(&env_key).is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    if let Ok(flags) = std::env::var("RUSTFLAGS")
+        && flags.contains("linker=")
+    {
+        return true;
+    }
+    let section = format!("[target.{target}]");
+    let quoted_section = format!("[target.\"{target}\"]");
+    for anc in start_dir.ancestors() {
+        for rel in [".cargo/config.toml", ".cargo/config"] {
+            let cfg_path = anc.join(rel);
+            if let Ok(contents) = fs::read_to_string(&cfg_path) {
+                let mut in_section = false;
+                for raw in contents.lines() {
+                    let line = raw.split('#').next().unwrap_or("").trim();
+                    if line.starts_with('[') {
+                        in_section = line == section || line == quoted_section;
+                    } else if in_section && line.starts_with("linker") && line.contains('=') {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn extract_explicit_target_from_cargo_args(cargo_args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < cargo_args.len() {
+        let tok = cargo_args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if let Some(val) = tok.strip_prefix("--target=") {
+            return Some(val.to_string());
+        }
+        if tok == "--target"
+            && let Some(val) = cargo_args.get(i + 1)
+        {
+            return Some(val.clone());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn ensure_zig_cc_shim(cache_dir: &Path, zig_target: &str) -> Result<PathBuf> {
+    let shim_dir = cache_dir.join("cargo-unkernel").join("shims");
+    fs::create_dir_all(&shim_dir)
+        .with_context(|| format!("create shim dir {}", shim_dir.display()))?;
+    let safe_name = zig_target.replace('.', "_");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = shim_dir.join(format!("{safe_name}-zigcc.sh"));
+        let content =
+            format!("#!/bin/sh\nexec cargo-zigbuild zig cc -- -target {zig_target} \"$@\"\n");
+        if fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
+            fs::write(&path, content)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(path)
+    }
+    #[cfg(windows)]
+    {
+        let path = shim_dir.join(format!("{safe_name}-zigcc.cmd"));
+        let content = format!("@echo off\r\ncargo-zigbuild zig cc -- -target {zig_target} %*\r\n");
+        if fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
+            fs::write(&path, content)?;
+        }
+        Ok(path)
+    }
+}
+
+#[derive(Debug)]
+struct ResolvedLinker {
+    linker_path: Option<PathBuf>,
+    cc_path: Option<PathBuf>,
+    use_cargo_zigbuild_subcmd: bool,
+    zig_target_suffix: Option<String>,
+    description: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_linker(
+    choice: LinkerChoice,
+    target: &str,
+    wrap_kind: CargoWrapKind,
+    sysroot: &Path,
+    host_triple: &str,
+    has_c_links_dep: bool,
+    cache_dir: &Path,
+    cwd: &Path,
+) -> Result<ResolvedLinker> {
+    let is_gnu = target.contains("gnu");
+    let is_musl = target.contains("musl");
+
+    if choice == LinkerChoice::None {
+        return Ok(ResolvedLinker {
+            linker_path: None,
+            cc_path: None,
+            use_cargo_zigbuild_subcmd: false,
+            zig_target_suffix: None,
+            description: "none (user/default)".into(),
+        });
+    }
+
+    if choice == LinkerChoice::Auto && user_configured_linker(target, cwd) {
+        return Ok(ResolvedLinker {
+            linker_path: None,
+            cc_path: None,
+            use_cargo_zigbuild_subcmd: false,
+            zig_target_suffix: None,
+            description: "existing user cargo/env linker config".into(),
+        });
+    }
+
+    let has_zigbuild = find_in_path("cargo-zigbuild").is_some() && find_in_path("zig").is_some();
+    let cross_gcc_name = if is_gnu {
+        "aarch64-linux-gnu-gcc"
+    } else {
+        "aarch64-linux-musl-gcc"
+    };
+    let cross_gcc = find_in_path(cross_gcc_name);
+    let rust_lld = find_sysroot_rust_lld(sysroot, host_triple);
+
+    let make_zig = || -> Result<ResolvedLinker> {
+        if !has_zigbuild {
+            bail!(
+                "requested --linker zig, but `cargo-zigbuild` and/or `zig` were not found on PATH.\n\
+                 Install both (e.g. `cargo install cargo-zigbuild` and install `zig`)."
+            );
+        }
+        let zig_target = if is_gnu {
+            format!("aarch64-linux-gnu.{ZIG_GNU_GLIBC_VERSION}")
+        } else {
+            "aarch64-linux-musl".to_string()
+        };
+        if wrap_kind == CargoWrapKind::Build {
+            let suffix = if is_gnu {
+                Some(format!("{target}.{ZIG_GNU_GLIBC_VERSION}"))
+            } else {
+                None
+            };
+            return Ok(ResolvedLinker {
+                linker_path: None,
+                cc_path: None,
+                use_cargo_zigbuild_subcmd: true,
+                zig_target_suffix: suffix,
+                description: format!("cargo-zigbuild ({zig_target})"),
+            });
+        }
+        let shim = ensure_zig_cc_shim(cache_dir, &zig_target)?;
+        Ok(ResolvedLinker {
+            linker_path: Some(shim.clone()),
+            cc_path: Some(shim),
+            use_cargo_zigbuild_subcmd: false,
+            zig_target_suffix: None,
+            description: format!("cargo-zigbuild zig cc shim ({zig_target})"),
+        })
+    };
+
+    match choice {
+        LinkerChoice::Zig => make_zig(),
+        LinkerChoice::Gcc => {
+            let gcc = cross_gcc.ok_or_else(|| {
+                anyhow!("requested --linker gcc, but `{cross_gcc_name}` was not found on PATH")
+            })?;
+            Ok(ResolvedLinker {
+                linker_path: Some(gcc.clone()),
+                cc_path: Some(gcc),
+                use_cargo_zigbuild_subcmd: false,
+                zig_target_suffix: None,
+                description: format!("cross-gcc ({cross_gcc_name})"),
+            })
+        }
+        LinkerChoice::Lld => {
+            if is_gnu {
+                bail!(
+                    "rust-lld cannot link `{target}` without a glibc sysroot; \
+                     use `--linker zig`, `--linker gcc`, or default `aarch64-unknown-linux-musl`"
+                );
+            }
+            let lld = rust_lld.ok_or_else(|| {
+                anyhow!("requested --linker lld, but `rust-lld` was not found in rustc sysroot")
+            })?;
+            Ok(ResolvedLinker {
+                linker_path: Some(lld),
+                cc_path: None,
+                use_cargo_zigbuild_subcmd: false,
+                zig_target_suffix: None,
+                description: "rustc sysroot rust-lld".into(),
+            })
+        }
+        LinkerChoice::Auto => {
+            if is_gnu {
+                if host_triple == target {
+                    return Ok(ResolvedLinker {
+                        linker_path: None,
+                        cc_path: None,
+                        use_cargo_zigbuild_subcmd: false,
+                        zig_target_suffix: None,
+                        description: "native host cc".into(),
+                    });
+                }
+                if let Some(gcc) = cross_gcc {
+                    return Ok(ResolvedLinker {
+                        linker_path: Some(gcc.clone()),
+                        cc_path: Some(gcc),
+                        use_cargo_zigbuild_subcmd: false,
+                        zig_target_suffix: None,
+                        description: format!("cross-gcc ({cross_gcc_name})"),
+                    });
+                }
+                if has_zigbuild {
+                    return make_zig();
+                }
+                bail!(
+                    "no linker found for `{target}` (`rust-lld` cannot link glibc targets without a glibc sysroot).\n\
+                     Install `cargo-zigbuild` + `zig`, install `{cross_gcc_name}`, or use the default musl target (`aarch64-unknown-linux-musl`)."
+                );
+            }
+
+            // musl target: prefer zigbuild if crate has C `links`/`cc` deps and zigbuild is installed.
+            if has_c_links_dep && has_zigbuild {
+                return make_zig();
+            }
+            if has_c_links_dep && let Some(gcc) = cross_gcc {
+                return Ok(ResolvedLinker {
+                    linker_path: Some(gcc.clone()),
+                    cc_path: Some(gcc),
+                    use_cargo_zigbuild_subcmd: false,
+                    zig_target_suffix: None,
+                    description: format!("cross-gcc ({cross_gcc_name})"),
+                });
+            }
+            if is_musl && let Some(lld) = rust_lld {
+                return Ok(ResolvedLinker {
+                    linker_path: Some(lld),
+                    cc_path: None,
+                    use_cargo_zigbuild_subcmd: false,
+                    zig_target_suffix: None,
+                    description: "rustc sysroot rust-lld".into(),
+                });
+            }
+            if let Some(gcc) = cross_gcc {
+                return Ok(ResolvedLinker {
+                    linker_path: Some(gcc.clone()),
+                    cc_path: Some(gcc),
+                    use_cargo_zigbuild_subcmd: false,
+                    zig_target_suffix: None,
+                    description: format!("cross-gcc ({cross_gcc_name})"),
+                });
+            }
+            if has_zigbuild {
+                return make_zig();
+            }
+            bail!(
+                "no suitable linker found for `{target}`.\n\
+                 Options: ensure `rust-lld` is in your rustc toolchain, install `cargo-zigbuild` + `zig`, or install `{cross_gcc_name}`."
+            );
+        }
+        LinkerChoice::None => unreachable!(),
+    }
+}
+
+fn toml_escape_string(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
+}
+
+/// Execute `cargo unkernel test | run | build | bench | nextest`.
+pub fn run_cargo_wrapper(
+    kind: CargoWrapKind,
+    opts: &WrapperOptions,
+    forwarded_runner_args: &[String],
+    cargo_args: &[String],
+) -> Result<i32> {
+    let cwd = std::env::current_dir().context("failed to read current working directory")?;
+    let explicit_target = extract_explicit_target_from_cargo_args(cargo_args);
+    let target = explicit_target
+        .clone()
+        .or_else(|| opts.target.clone())
+        .or_else(|| {
+            if opts.glibc {
+                Some(DEFAULT_GNU_TARGET.to_string())
+            } else {
+                std::env::var("CARGO_BUILD_TARGET")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            }
+        })
+        .unwrap_or_else(|| DEFAULT_MUSL_TARGET.to_string());
+
+    let sysroot = rustc_sysroot()?;
+    let host_triple = rustc_host_triple()?;
+    if !target_stdlib_installed(&sysroot, &target) {
+        bail!(
+            "Rust standard library for target `{target}` is not installed in {}.\n\
+             Install it with: rustup target add {target}",
+            sysroot.display()
+        );
+    }
+
+    let meta = read_cargo_metadata();
+    let cache_dir = opts
+        .run
+        .vm
+        .cache_dir
+        .clone()
+        .unwrap_or_else(default_cache_dir);
+
+    let linker = resolve_linker(
+        opts.linker,
+        &target,
+        kind,
+        &sysroot,
+        &host_triple,
+        meta.as_ref().is_some_and(|m| m.has_c_links_dep),
+        &cache_dir,
+        &cwd,
+    )?;
+
+    if opts.run.vm.verbose {
+        eprintln!(
+            "[cargo-unkernel] wrapper={} target={} linker={}",
+            kind.as_str(),
+            target,
+            linker.description
+        );
+    }
+
+    // Start ephemeral in-process session server for multi-binary test/bench/nextest runs
+    // when compatible (no sandbox/net/cow-diff overrides that require per-invocation VM setup).
+    let session_eligible = matches!(
+        kind,
+        CargoWrapKind::Test | CargoWrapKind::Bench | CargoWrapKind::Nextest
+    ) && !opts.no_session
+        && !opts.run.vm.sandbox
+        && !opts.run.vm.require_sandbox
+        && !opts.run.vm.console
+        && !opts.run.show_diff
+        && !opts.run.commit_cow;
+
+    let session_handle = if session_eligible && let Some(ref m) = meta {
+        let resolved_distro = if opts.run.vm.distro == "auto" {
+            if target.contains("gnu") {
+                "debian"
+            } else {
+                "alpine"
+            }
+        } else {
+            opts.run.vm.distro.as_str()
+        };
+        let extra_mounts: Vec<MountSpec> = opts
+            .run
+            .mounts
+            .iter()
+            .map(|s| MountSpec::parse(s).map_err(|e| anyhow!("{e:#}")))
+            .collect::<Result<_>>()?;
+        let mirror = cfg!(unix) && !opts.run.no_mirror_paths;
+        let ws_canon = canonicalize_best_effort(&m.workspace_root);
+        let tgt_canon = canonicalize_best_effort(&m.target_directory);
+        let session_mounts = build_session_mounts(
+            &ws_canon,
+            &tgt_canon,
+            &target,
+            opts.run.effective_mount_mode(),
+            &extra_mounts,
+            mirror,
+        );
+        let session_distro = if resolved_distro == "none" {
+            None
+        } else {
+            Some(resolved_distro.to_string())
+        };
+        let mem = opts.run.vm.effective_mem(session_distro.as_deref());
+        let vm_cfg = VmConfig {
+            memory_mib: mem,
+            cpus: opts.run.vm.cpus,
+            distro: session_distro,
+            distro_file: opts.run.vm.distro_file.clone(),
+            bundle_file: opts.run.vm.bundle.clone(),
+            cache_dir: opts.run.vm.cache_dir.clone(),
+            unkernel_version: opts.run.vm.unkernel_version.clone(),
+            offline: opts.run.vm.offline,
+            rebuild_cache: opts.run.vm.rebuild_cache,
+            no_disk_cache: opts.run.vm.no_disk_cache,
+            jit: !opts.run.vm.no_jit,
+            mounts: session_mounts,
+            net: unkernel_rs::NetConfig {
+                enabled: opts.run.vm.net || !opts.run.vm.allow_hosts.is_empty(),
+                allow_lan: opts.run.vm.allow_lan,
+                allow_hosts: opts.run.vm.allow_hosts.clone(),
+                ..Default::default()
+            },
+            ..VmConfig::default()
+        };
+        if can_use_snapshot(&vm_cfg, !opts.run.vm.no_snapshot).is_ok() {
+            let snap_opts = SnapshotOptions {
+                enabled: true,
+                rebuild: opts.run.vm.rebuild_snapshot,
+                verbose: opts.run.vm.verbose,
+            };
+            match SessionServerHandle::start(vm_cfg, opts.isolation, snap_opts) {
+                Ok(h) => {
+                    if opts.run.vm.verbose {
+                        eprintln!(
+                            "[cargo-unkernel] session server ready ({:?}) at {}",
+                            opts.isolation, h.addr
+                        );
+                    }
+                    Some(h)
+                }
+                Err(err) => {
+                    if opts.run.vm.verbose {
+                        eprintln!(
+                            "[cargo-unkernel] session server startup failed ({err:#}); falling back to standalone"
+                        );
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let current_exe =
+        std::env::current_exe().context("failed to determine cargo-unkernel executable path")?;
+
+    let mut cmd = if linker.use_cargo_zigbuild_subcmd {
+        let mut c = Command::new("cargo-zigbuild");
+        c.arg("zigbuild");
+        c
+    } else {
+        let mut c = Command::new("cargo");
+        match kind {
+            CargoWrapKind::Test => {
+                c.arg("test");
+            }
+            CargoWrapKind::Run => {
+                c.arg("run");
+            }
+            CargoWrapKind::Build => {
+                c.arg("build");
+            }
+            CargoWrapKind::Bench => {
+                c.arg("bench");
+            }
+            CargoWrapKind::Nextest => {
+                c.arg("nextest");
+                if !cargo_args
+                    .first()
+                    .is_some_and(|a| a == "run" || a == "list")
+                {
+                    c.arg("run");
+                }
+            }
+        }
+        c
+    };
+
+    if explicit_target.is_none() {
+        cmd.arg("--target");
+        cmd.arg(linker.zig_target_suffix.as_deref().unwrap_or(&target));
+    }
+
+    if opts.run.vm.offline && !cargo_args.iter().any(|a| a == "--offline") {
+        cmd.arg("--offline");
+    }
+
+    // Inject runner via `--config target.<triple>.runner=[...]` (space-safe on Windows/macOS).
+    if kind != CargoWrapKind::Build {
+        let runner_cfg = format!(
+            "target.{target}.runner=[{}]",
+            toml_escape_string(&current_exe.to_string_lossy())
+        );
+        cmd.args(["--config", &runner_cfg]);
+    }
+
+    if let Some(ref linker_path) = linker.linker_path {
+        let linker_cfg = format!(
+            "target.{target}.linker={}",
+            toml_escape_string(&linker_path.to_string_lossy())
+        );
+        cmd.args(["--config", &linker_cfg]);
+    }
+
+    if let Some(ref cc_path) = linker.cc_path {
+        let cc_env = format!("CC_{}", target.replace('-', "_"));
+        cmd.env(cc_env, cc_path);
+    }
+
+    // Export ground-truth workspace root & target directory from `cargo metadata`.
+    if let Some(ref m) = meta {
+        cmd.env(WORKSPACE_ROOT_ENV, &m.workspace_root);
+        cmd.env(TARGET_DIR_ENV, &m.target_directory);
+    }
+
+    // Forward all runner flags cleanly via `CARGO_UNKERNEL_OPTS`.
+    if !forwarded_runner_args.is_empty() {
+        let json = serde_json::to_string(forwarded_runner_args)?;
+        cmd.env(CARGO_UNKERNEL_OPTS_ENV, json);
+    }
+
+    if let Some(ref sess) = session_handle {
+        cmd.env(SESSION_ADDR_ENV, &sess.addr);
+        cmd.env(SESSION_TOKEN_ENV, &sess.token);
+        cmd.env(SESSION_VERSION_ENV, &sess.version);
+    }
+
+    cmd.args(cargo_args);
+
+    let status = cmd
+        .status()
+        .with_context(|| format!("failed to launch `{:?}`", cmd.get_program()))?;
+
+    if let Some(sess) = session_handle {
+        sess.shutdown();
+    }
+
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Print or write a `.cargo/config.toml` configuration snippet (`cargo unkernel init`).
+pub fn run_init(write: bool, force: bool, glibc: bool) -> Result<i32> {
+    let snippet = if glibc {
+        format!(
+            "[target.{DEFAULT_GNU_TARGET}]\n\
+             runner = \"cargo-unkernel\"\n"
+        )
+    } else {
+        format!(
+            "[target.{DEFAULT_MUSL_TARGET}]\n\
+             linker = \"rust-lld\"\n\
+             runner = \"cargo-unkernel\"\n"
+        )
+    };
+
+    if !write {
+        println!("# Add to .cargo/config.toml:\n{snippet}");
+        println!("# Or pass `--write` to write .cargo/config.toml automatically.");
+        return Ok(0);
+    }
+
+    let cfg_dir = PathBuf::from(".cargo");
+    let cfg_path = cfg_dir.join("config.toml");
+    if cfg_path.exists() && !force {
+        let existing = fs::read_to_string(&cfg_path)?;
+        let header = if glibc {
+            format!("[target.{DEFAULT_GNU_TARGET}]")
+        } else {
+            format!("[target.{DEFAULT_MUSL_TARGET}]")
+        };
+        if existing.contains(&header) {
+            bail!(
+                "{} already defines {header}; pass --force to overwrite",
+                cfg_path.display()
+            );
+        }
+        let mut updated = existing;
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push('\n');
+        updated.push_str(&snippet);
+        fs::write(&cfg_path, updated)?;
+        println!("Appended runner config to {}", cfg_path.display());
+    } else {
+        fs::create_dir_all(&cfg_dir)?;
+        fs::write(&cfg_path, &snippet)?;
+        println!("Wrote {}", cfg_path.display());
+    }
+    Ok(0)
+}
+
+/// Diagnose host toolchain, cross-linkers, cache health, and `.cwasm` key permissions (`cargo unkernel doctor`).
+pub fn run_doctor(cache_dir: Option<&Path>) -> Result<i32> {
+    println!("cargo-unkernel v{}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "host: {} / {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+
+    match (rustc_sysroot(), rustc_host_triple()) {
+        (Ok(sysroot), Ok(host)) => {
+            println!("rustc host:    {host}");
+            println!("rustc sysroot: {}", sysroot.display());
+            for target in [DEFAULT_MUSL_TARGET, DEFAULT_GNU_TARGET] {
+                let installed = target_stdlib_installed(&sysroot, target);
+                println!(
+                    "target {target}: {}",
+                    if installed {
+                        "installed"
+                    } else {
+                        "missing (`rustup target add ...`)"
+                    }
+                );
+            }
+            let lld = find_sysroot_rust_lld(&sysroot, &host);
+            println!(
+                "rust-lld:      {}",
+                lld.map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "not found".into())
+            );
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            println!("rustc:         error ({e:#})");
+        }
+    }
+
+    for tool in [
+        "cargo-zigbuild",
+        "zig",
+        "aarch64-linux-musl-gcc",
+        "aarch64-linux-gnu-gcc",
+        "cargo-nextest",
+    ] {
+        println!(
+            "{tool:<14} {}",
+            find_in_path(tool)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "not found".into())
+        );
+    }
+
+    // Check `$HOME` permissions that affect unkernel-rs's `.cwasm` HMAC key (`mode & 0o022 == 0`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_path = PathBuf::from(home);
+            if let Ok(meta) = fs::metadata(&home_path) {
+                let mode = meta.mode() & 0o777;
+                if (mode & 0o022) != 0 {
+                    println!(
+                        "WARNING: HOME ({}) has group/world write bits ({mode:03o}); \
+                         unkernel-rs will skip on-disk .cwasm cache (~2-4s slower per boot). Fix with: chmod go-w ~",
+                        home_path.display()
+                    );
+                } else {
+                    println!("HOME perms:    {mode:03o} (ok for .cwasm signing key)");
+                }
+            }
+        }
+    }
+
+    let root = cache_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_cache_dir);
+    let snaps = list_snapshots(cache_dir)?;
+    println!("cache root:    {}", root.display());
+    println!(
+        "snapshot dir:  {} ({} cached)",
+        snapshot_cache_dir(cache_dir).display(),
+        snaps.len()
+    );
+    Ok(0)
+}

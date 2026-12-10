@@ -40,3 +40,12 @@ fn integration_pipes_stdin_to_compiled_bin() {
         "stdin-roundtrip-123\n"
     );
 }
+
+#[test]
+fn integration_writes_to_cargo_target_tmpdir() {
+    let tmpdir = env!("CARGO_TARGET_TMPDIR");
+    let path = std::path::Path::new(tmpdir).join(format!("e2e-tmp-{}.txt", std::process::id()));
+    std::fs::write(&path, b"target-tmpdir-ok").expect("write to CARGO_TARGET_TMPDIR");
+    assert_eq!(std::fs::read(&path).unwrap(), b"target-tmpdir-ok");
+    let _ = std::fs::remove_file(&path);
+}

@@ -1,13 +1,13 @@
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
 use unkernel_rs::{RamSnapshot, Vm, VmConfig, default_cache_dir};
 
-const SNAPSHOT_SCHEMA_VERSION: &str = "v1";
+/// Bump whenever snapshot filename/layout semantics or pinned `unkernel-rs` ABI changes.
+const SNAPSHOT_SCHEMA_VERSION: &str = "v2-uk0.11.3";
 
 /// Options controlling `.ukram` live-RAM warm boot snapshot caching.
 #[derive(Debug, Clone, Copy)]
@@ -24,18 +24,22 @@ pub enum BootOrigin {
         path: PathBuf,
         load_ms: u64,
         module_load_ms: u64,
+        from_cwasm_cache: bool,
         restore_ms: u64,
-        mount_ms: u64,
+        residual_ms: u64,
     },
     ColdBootCreatedSnapshot {
         path: PathBuf,
         boot_ms: u64,
+        from_cwasm_cache: bool,
         snapshot_ms: u64,
         mount_ms: u64,
         snapshot_bytes: u64,
+        saved: bool,
     },
     ColdBootDirect {
         boot_ms: u64,
+        from_cwasm_cache: bool,
         reason: &'static str,
     },
 }
@@ -96,20 +100,30 @@ fn sanitize_token(raw: &str) -> String {
         .collect()
 }
 
-fn short_file_sha256(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path)
-        .with_context(|| format!("failed to open {} for cache key hashing", path.display()))?;
+/// Fast O(1) metadata fingerprint `(canonical_path, len, mtime_ns)` for local custom
+/// `--bundle` / `--distro-file` paths, avoiding full-file SHA-256 on every invocation.
+fn fast_file_fingerprint(path: &Path) -> Result<String> {
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = fs::metadata(&canon)
+        .with_context(|| format!("failed to stat {} for cache key", path.display()))?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
+    hasher.update(canon.to_string_lossy().as_bytes());
+    hasher.update(b":");
+    hasher.update(meta.len().to_le_bytes());
+    hasher.update(mtime_ns.to_le_bytes());
     let digest = hasher.finalize();
     Ok(digest.iter().take(6).map(|b| format!("{b:02x}")).collect())
+}
+
+fn short_str_hash(val: &str) -> String {
+    let digest = Sha256::digest(val.as_bytes());
+    digest.iter().take(4).map(|b| format!("{b:02x}")).collect()
 }
 
 /// Build the deterministic cache path for a clean base VM `.ukram` snapshot.
@@ -123,31 +137,89 @@ pub fn snapshot_path_for(cfg: &VmConfig) -> Result<PathBuf> {
         cfg.cpus,
     );
     if let Some(bundle) = &cfg.bundle_file {
-        let h = short_file_sha256(bundle)?;
+        let h = fast_file_fingerprint(bundle)?;
         name.push_str(&format!("-bundle_{h}"));
+    } else if let Ok(pin) = std::env::var("UNKERNEL_RS_BUNDLE_SHA256")
+        && !pin.trim().is_empty()
+    {
+        name.push_str(&format!("-bpin_{}", short_str_hash(pin.trim())));
     }
     if let Some(distro_file) = &cfg.distro_file {
-        let h = short_file_sha256(distro_file)?;
+        let h = fast_file_fingerprint(distro_file)?;
         name.push_str(&format!("-distro_{h}"));
+    } else if let Ok(pin) = std::env::var("UNKERNEL_RS_DISTRO_SHA256")
+        && !pin.trim().is_empty()
+    {
+        name.push_str(&format!("-dpin_{}", short_str_hash(pin.trim())));
     }
     name.push_str(".ukram");
     Ok(snapshot_cache_dir(cfg.cache_dir.as_deref()).join(name))
 }
 
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| {
+        format!(
+            "failed to create snapshot cache directory {}",
+            dir.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Verify that an existing `.ukram` snapshot on Unix is owned by the current user
+/// and not group/world writable before loading it as kernel RAM.
+fn verify_snapshot_ownership(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path)
+            .with_context(|| format!("failed to stat snapshot {}", path.display()))?;
+        let my_uid = current_unix_uid();
+        if meta.uid() != my_uid {
+            anyhow::bail!(
+                "refusing to load RAM snapshot {} owned by uid {} (expected {})",
+                path.display(),
+                meta.uid(),
+                my_uid
+            );
+        }
+        if (meta.mode() & 0o022) != 0 {
+            anyhow::bail!(
+                "refusing to load group/world-writable RAM snapshot {} (mode {:o})",
+                path.display(),
+                meta.mode() & 0o777
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn current_unix_uid() -> u32 {
+    // Read uid from `/proc/self/status` or stat a private temp file? Avoid extra deps:
+    // on Unix we can check the uid of `$HOME` or `/proc/self`, or call libc::geteuid via FFI.
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+
 fn save_snapshot_atomic(snap: &RamSnapshot, target: &Path) -> Result<u64> {
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create snapshot cache directory {}",
-                parent.display()
-            )
-        })?;
+        ensure_private_dir(parent)?;
     }
     let tmp = target.with_extension(format!(
         "ukram.tmp.{}.{}",
         std::process::id(),
         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
@@ -157,6 +229,11 @@ fn save_snapshot_atomic(snap: &RamSnapshot, target: &Path) -> Result<u64> {
     if let Err(err) = save_res {
         let _ = fs::remove_file(&tmp);
         return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     let size = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     if let Err(err) = fs::rename(&tmp, target) {
@@ -172,7 +249,32 @@ fn save_snapshot_atomic(snap: &RamSnapshot, target: &Path) -> Result<u64> {
     Ok(size)
 }
 
-fn make_clean_base_config(cfg: &VmConfig) -> VmConfig {
+fn acquire_snapshot_lock(snap_path: &Path) -> Option<File> {
+    let parent = snap_path.parent()?;
+    if ensure_private_dir(parent).is_err() {
+        return None;
+    }
+    let lock_path = snap_path.with_extension("ukram.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    }
+    if file.lock().is_ok() {
+        Some(file)
+    } else {
+        None
+    }
+}
+
+pub fn make_clean_base_config(cfg: &VmConfig) -> VmConfig {
     VmConfig {
         memory_mib: cfg.memory_mib,
         cpus: cfg.cpus,
@@ -204,7 +306,7 @@ fn make_clean_base_config(cfg: &VmConfig) -> VmConfig {
     }
 }
 
-fn attach_mounts_dynamically(vm: &Vm, cfg: &VmConfig) -> Result<()> {
+pub fn attach_mounts_dynamically(vm: &Vm, cfg: &VmConfig) -> Result<()> {
     for m in &cfg.mounts {
         if m.copy_on_write {
             vm.mount_cow(&m.host_path, &m.guest_path).map_err(|e| {
@@ -228,16 +330,129 @@ fn attach_mounts_dynamically(vm: &Vm, cfg: &VmConfig) -> Result<()> {
     Ok(())
 }
 
+/// Load a cached `.ukram` snapshot into memory (creating it once under an advisory lock
+/// if absent). Used by both standalone runners and the in-process session server.
+pub fn load_or_create_base_snapshot(
+    cfg: &VmConfig,
+    opts: SnapshotOptions,
+) -> Result<(RamSnapshot, PathBuf, bool)> {
+    let clean_cfg = make_clean_base_config(cfg);
+    let snap_path = snapshot_path_for(&clean_cfg)?;
+
+    if !opts.rebuild
+        && snap_path.is_file()
+        && verify_snapshot_ownership(&snap_path).is_ok()
+        && let Ok(snap) = RamSnapshot::load_with_config(&snap_path, cfg)
+    {
+        return Ok((snap, snap_path, true));
+    }
+
+    let _lock = acquire_snapshot_lock(&snap_path);
+
+    // Double-check after acquiring lock in case a sibling runner created the snapshot.
+    if !opts.rebuild
+        && snap_path.is_file()
+        && verify_snapshot_ownership(&snap_path).is_ok()
+        && let Ok(snap) = RamSnapshot::load_with_config(&snap_path, cfg)
+    {
+        return Ok((snap, snap_path, true));
+    }
+
+    let vm = Vm::boot(clean_cfg).map_err(|e| anyhow!("failed to boot base unkernel VM: {e:#}"))?;
+    let snap_res = vm
+        .ram_snapshot()
+        .map_err(|e| anyhow!("failed to capture base RAM snapshot: {e:#}"));
+    vm.pause();
+    vm.shutdown();
+    let snap = snap_res?;
+
+    if let Err(err) = save_snapshot_atomic(&snap, &snap_path)
+        && opts.verbose
+    {
+        eprintln!("[cargo-unkernel] warning: could not save snapshot cache ({err:#})");
+    }
+
+    // Reload with caller's full config (or rebind mounts/net/sandbox via load_with_config).
+    let loaded = if snap_path.is_file() {
+        RamSnapshot::load_with_config(&snap_path, cfg).unwrap_or(snap)
+    } else {
+        snap
+    };
+    Ok((loaded, snap_path, false))
+}
+
+fn try_restore_existing(
+    snap_path: &Path,
+    cfg: &VmConfig,
+    opts: SnapshotOptions,
+) -> Result<Option<(Vm, BootOrigin)>> {
+    if opts.rebuild || !snap_path.is_file() {
+        return Ok(None);
+    }
+    if let Err(err) = verify_snapshot_ownership(snap_path) {
+        if opts.verbose {
+            eprintln!("[cargo-unkernel] skipping snapshot: {err:#}");
+        }
+        return Ok(None);
+    }
+
+    let t_load = Instant::now();
+    let snap = match RamSnapshot::load_with_config(snap_path, cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            // Only remove corrupt/incompatible snapshot files when deserialization itself fails.
+            if opts.verbose {
+                eprintln!(
+                    "[cargo-unkernel] cached snapshot invalid ({e:#}); regenerating {}",
+                    snap_path.display()
+                );
+            }
+            let _ = fs::remove_file(snap_path);
+            return Ok(None);
+        }
+    };
+    let load_ms = t_load.elapsed().as_millis() as u64;
+
+    let t_restore = Instant::now();
+    // Never delete the shared snapshot if `restore` fails (e.g. due to `--timeout-ms`
+    // or a bad mount path): propagate the error directly.
+    let vm = snap.restore(None, None).map_err(|e| {
+        anyhow!(
+            "failed to restore VM from cached snapshot {}: {e:#}",
+            snap_path.display()
+        )
+    })?;
+    let total_restore_ms = t_restore.elapsed().as_millis() as u64;
+    let timings = vm.timings();
+    let residual_ms = total_restore_ms
+        .saturating_sub(timings.module_load_ms)
+        .saturating_sub(timings.ready_ms);
+
+    Ok(Some((
+        vm,
+        BootOrigin::RestoredSnapshot {
+            path: snap_path.to_path_buf(),
+            load_ms,
+            module_load_ms: timings.module_load_ms,
+            from_cwasm_cache: timings.from_cwasm_cache,
+            restore_ms: timings.ready_ms,
+            residual_ms,
+        },
+    )))
+}
+
 /// Boot a VM from a cached `.ukram` live-RAM snapshot when available, or cold-boot
-/// and populate the snapshot cache automatically for fast subsequent invocations.
+/// and populate the snapshot cache automatically (single-flight under advisory lock).
 pub fn boot_or_restore(cfg: VmConfig, opts: SnapshotOptions) -> Result<(Vm, BootOrigin)> {
     if let Err(reason) = can_use_snapshot(&cfg, opts.enabled) {
         let t0 = Instant::now();
         let vm = Vm::boot(cfg).map_err(|e| anyhow!("failed to boot unkernel VM: {e:#}"))?;
+        let from_cwasm_cache = vm.timings().from_cwasm_cache;
         return Ok((
             vm,
             BootOrigin::ColdBootDirect {
                 boot_ms: t0.elapsed().as_millis() as u64,
+                from_cwasm_cache,
                 reason,
             },
         ));
@@ -245,71 +460,64 @@ pub fn boot_or_restore(cfg: VmConfig, opts: SnapshotOptions) -> Result<(Vm, Boot
 
     let snap_path = snapshot_path_for(&cfg)?;
 
-    // Fast path: restore from cached .ukram snapshot.
-    if !opts.rebuild && snap_path.is_file() {
-        let t_load = Instant::now();
-        match RamSnapshot::load_with_config(&snap_path, &cfg) {
-            Ok(snap) => {
-                let load_ms = t_load.elapsed().as_millis() as u64;
-                let t_restore = Instant::now();
-                match snap.restore(None, None) {
-                    Ok(vm) => {
-                        let total_restore_ms = t_restore.elapsed().as_millis() as u64;
-                        let timings = vm.timings();
-                        let mount_ms = total_restore_ms
-                            .saturating_sub(timings.module_load_ms)
-                            .saturating_sub(timings.ready_ms);
-                        return Ok((
-                            vm,
-                            BootOrigin::RestoredSnapshot {
-                                path: snap_path,
-                                load_ms,
-                                module_load_ms: timings.module_load_ms,
-                                restore_ms: timings.ready_ms,
-                                mount_ms,
-                            },
-                        ));
-                    }
-                    Err(e) => {
-                        if opts.verbose {
-                            eprintln!(
-                                "[cargo-unkernel] cached snapshot restore failed ({e:#}); regenerating {}",
-                                snap_path.display()
-                            );
-                        }
-                        let _ = fs::remove_file(&snap_path);
-                    }
-                }
-            }
-            Err(e) => {
-                if opts.verbose {
-                    eprintln!(
-                        "[cargo-unkernel] cached snapshot invalid ({e:#}); regenerating {}",
-                        snap_path.display()
-                    );
-                }
-                let _ = fs::remove_file(&snap_path);
-            }
-        }
+    // Fast path (lock-free read of existing snapshot).
+    if let Some(hit) = try_restore_existing(&snap_path, &cfg, opts)? {
+        return Ok(hit);
     }
 
-    // Cache miss: boot clean base VM (no mounts) so the saved RAM snapshot stays project-agnostic.
+    // Single-flight lock so parallel `cargo nextest` / `cargo test` invocations don't
+    // stampede-boot N cold VMs simultaneously on first run.
+    let _lock = acquire_snapshot_lock(&snap_path);
+
+    // Re-check after acquiring lock: a sibling may have finished creating the snapshot.
+    if let Some(hit) = try_restore_existing(&snap_path, &cfg, opts)? {
+        return Ok(hit);
+    }
+
+    // First-time cold boot: print a concise progress note if artifacts aren't warmed yet.
+    if !opts.verbose {
+        eprintln!(
+            "[cargo-unkernel] preparing base Linux VM snapshot (first run for {} / {} MiB)...",
+            cfg.distro.as_deref().unwrap_or("none"),
+            cfg.memory_mib
+        );
+    }
+
     let clean_cfg = make_clean_base_config(&cfg);
     let t_boot = Instant::now();
     let base_vm =
         Vm::boot(clean_cfg).map_err(|e| anyhow!("failed to boot base unkernel VM: {e:#}"))?;
     let boot_ms = t_boot.elapsed().as_millis() as u64;
+    let from_cwasm_cache = base_vm.timings().from_cwasm_cache;
 
     let t_snap = Instant::now();
-    let snap = base_vm
-        .ram_snapshot()
-        .map_err(|e| anyhow!("failed to capture base RAM snapshot: {e:#}"))?;
-    let snapshot_bytes = save_snapshot_atomic(&snap, &snap_path)?;
+    let (saved, snapshot_bytes) = match base_vm.ram_snapshot() {
+        Ok(snap) => match save_snapshot_atomic(&snap, &snap_path) {
+            Ok(bytes) => (true, bytes),
+            Err(err) => {
+                if opts.verbose {
+                    eprintln!(
+                        "[cargo-unkernel] warning: snapshot cache save failed ({err:#}); continuing"
+                    );
+                }
+                (false, 0)
+            }
+        },
+        Err(err) => {
+            if opts.verbose {
+                eprintln!(
+                    "[cargo-unkernel] warning: RAM snapshot capture failed ({err:#}); continuing"
+                );
+            }
+            (false, 0)
+        }
+    };
     let snapshot_ms = t_snap.elapsed().as_millis() as u64;
+    drop(_lock);
 
-    // If Landlock sandboxing or hard VM timeout was requested, restore from the just-captured
-    // snapshot with full `cfg` so Landlock/epoch ticker apply cleanly before executing user code.
-    if cfg.sandbox || cfg.require_sandbox || cfg.vm_timeout.is_some() {
+    // If Landlock sandboxing or hard VM timeout was requested, restore from the just-saved
+    // snapshot with full `cfg` so Landlock / epoch ticker apply cleanly.
+    if saved && (cfg.sandbox || cfg.require_sandbox || cfg.vm_timeout.is_some()) {
         base_vm.pause();
         base_vm.shutdown();
         let t_restore = Instant::now();
@@ -324,9 +532,27 @@ pub fn boot_or_restore(cfg: VmConfig, opts: SnapshotOptions) -> Result<(Vm, Boot
             BootOrigin::ColdBootCreatedSnapshot {
                 path: snap_path,
                 boot_ms,
+                from_cwasm_cache,
                 snapshot_ms,
                 mount_ms,
                 snapshot_bytes,
+                saved,
+            },
+        ));
+    }
+
+    if cfg.sandbox || cfg.require_sandbox || cfg.vm_timeout.is_some() {
+        // Fallback when snapshot couldn't be saved but sandbox/timeout was requested.
+        base_vm.pause();
+        base_vm.shutdown();
+        let t0 = Instant::now();
+        let vm = Vm::boot(cfg).map_err(|e| anyhow!("failed to boot unkernel VM: {e:#}"))?;
+        return Ok((
+            vm,
+            BootOrigin::ColdBootDirect {
+                boot_ms: t0.elapsed().as_millis() as u64,
+                from_cwasm_cache,
+                reason: "snapshot save unavailable with sandbox/timeout",
             },
         ));
     }
@@ -345,9 +571,11 @@ pub fn boot_or_restore(cfg: VmConfig, opts: SnapshotOptions) -> Result<(Vm, Boot
         BootOrigin::ColdBootCreatedSnapshot {
             path: snap_path,
             boot_ms,
+            from_cwasm_cache,
             snapshot_ms,
             mount_ms,
             snapshot_bytes,
+            saved,
         },
     ))
 }
@@ -373,9 +601,12 @@ pub fn warm_cache(
         });
     }
 
+    let _lock = acquire_snapshot_lock(&snap_path);
+
     if !rebuild_snapshot && snap_path.is_file() {
-        // Validate the existing snapshot is readable for this config.
-        if RamSnapshot::load_with_config(&snap_path, &clean_cfg).is_ok() {
+        if verify_snapshot_ownership(&snap_path).is_ok()
+            && RamSnapshot::load_with_config(&snap_path, &clean_cfg).is_ok()
+        {
             let size = fs::metadata(&snap_path).map(|m| m.len()).unwrap_or(0);
             return Ok(WarmReport {
                 snapshot_path: Some(snap_path),
@@ -438,16 +669,34 @@ pub fn list_snapshots(cache_dir: Option<&Path>) -> Result<Vec<CachedSnapshotInfo
     Ok(out)
 }
 
-/// Delete all cached `.ukram` snapshots managed by `cargo-unkernel`.
+/// Delete all cached `.ukram` snapshots, leftover `.ukram.tmp.*` files, and `.ukram.lock` files.
 pub fn clean_snapshots(cache_dir: Option<&Path>) -> Result<(usize, u64)> {
-    let entries = list_snapshots(cache_dir)?;
+    let dir = snapshot_cache_dir(cache_dir);
+    if !dir.exists() {
+        return Ok((0, 0));
+    }
     let mut removed_count = 0usize;
     let mut removed_bytes = 0u64;
-    for item in entries {
-        fs::remove_file(&item.path)
-            .with_context(|| format!("failed to remove snapshot {}", item.path.display()))?;
-        removed_count += 1;
-        removed_bytes += item.size_bytes;
+    for entry in fs::read_dir(&dir)
+        .with_context(|| format!("failed to read snapshot cache dir {}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let is_managed = name.ends_with(".ukram")
+            || name.contains(".ukram.tmp.")
+            || name.ends_with(".ukram.lock");
+        if is_managed
+            && let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            fs::remove_file(&path)
+                .with_context(|| format!("failed to remove snapshot {}", path.display()))?;
+            if name.ends_with(".ukram") {
+                removed_count += 1;
+            }
+            removed_bytes += meta.len();
+        }
     }
     Ok((removed_count, removed_bytes))
 }
@@ -458,12 +707,15 @@ mod tests {
 
     #[test]
     fn snapshot_path_reflects_version_distro_memory_and_cpus() {
-        let mut cfg = VmConfig::default();
-        cfg.memory_mib = 256;
-        cfg.cpus = 2;
-        cfg.distro = Some("alpine".into());
+        let cfg = VmConfig {
+            memory_mib: 256,
+            cpus: 2,
+            distro: Some("alpine".into()),
+            ..VmConfig::default()
+        };
         let p = snapshot_path_for(&cfg).unwrap();
         let name = p.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(SNAPSHOT_SCHEMA_VERSION), "name={name}");
         assert!(name.contains("alpine"), "name={name}");
         assert!(name.contains("mem256"), "name={name}");
         assert!(name.contains("cpu2"), "name={name}");
@@ -476,5 +728,23 @@ mod tests {
         assert!(can_use_snapshot(&cfg, true).is_ok());
         cfg.net.enabled = true;
         assert!(can_use_snapshot(&cfg, true).is_err());
+    }
+
+    #[test]
+    fn clean_snapshots_also_removes_leaked_tmp_and_lock_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_dir = snapshot_cache_dir(Some(dir.path()));
+        fs::create_dir_all(&snap_dir).unwrap();
+        fs::write(snap_dir.join("test.ukram"), b"1234").unwrap();
+        fs::write(snap_dir.join("test.ukram.tmp.123.456"), b"56789").unwrap();
+        fs::write(snap_dir.join("test.ukram.lock"), b"").unwrap();
+        fs::write(snap_dir.join("keep.txt"), b"keep").unwrap();
+
+        let (count, bytes) = clean_snapshots(Some(dir.path())).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(bytes, 9);
+        assert!(snap_dir.join("keep.txt").is_file());
+        assert!(!snap_dir.join("test.ukram.tmp.123.456").exists());
+        assert!(!snap_dir.join("test.ukram.lock").exists());
     }
 }

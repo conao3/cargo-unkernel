@@ -6,6 +6,7 @@ rust-version = "1.95"
 authors = ["Naoya Yamashita <conao3@gmail.com>"]
 description = "Cargo runner to execute aarch64 Linux binaries and tests inside a real Linux 7.x kernel via unkernel-rs (no Docker, no VM, no KVM)"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/conao3/cargo-unkernel"
 readme = "README.md"
 keywords = ["cargo", "runner", "linux", "unkernel", "wasm"]
 categories = ["development-tools::cargo-plugins", "development-tools::testing", "virtualization"]
@@ -22,11 +23,22 @@ path = "src/lib.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4.5", features = ["derive", "env"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
-unkernel-rs = "0.11.3"
+unkernel-rs = "=0.11.3"
 
 [dev-dependencies]
 tempfile = "3"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [profile.release]
 strip = "symbols"
