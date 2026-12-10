@@ -1,8 +1,8 @@
 //! Minimal `kwtty` binary-protocol client over `unkernel_rs::Vm::vsock_connect(TTY_PORT, ...)`.
 //!
 //! Unlike `Vm::run_stdio_pipes` (which hardcodes the host process's own stdin/stdout/stderr),
-//! this client accepts arbitrary callbacks/channels for stdout, stderr, stdin, and signal
-//! forwarding, enabling the in-process session server to run multiple test binaries cleanly.
+//! this client accepts arbitrary callbacks/channels for stdout, stderr, stdin, signal
+//! forwarding, and clean disconnect-triggered cancellation (`KILL` + vsock reset).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -33,6 +33,9 @@ pub enum StdinEvent {
     Data(Vec<u8>),
     Eof,
     Signal(String),
+    /// Client disconnected unexpectedly before process exit: kill the guest process
+    /// and immediately reset the vsock stream so `read_frame` unblocks.
+    Disconnect,
 }
 
 fn encode_frame(ftype: u8, flags: u8, payload: &[u8]) -> Result<Vec<u8>> {
@@ -204,7 +207,7 @@ fn abort_exec(stream: &VsockStream) {
 }
 
 /// Run a command inside `vm` via `kwtty` pipes, streaming stdout/stderr to callbacks
-/// and consuming stdin/signal events from `stdin_rx`, with optional per-exec timeout.
+/// and consuming stdin/signal/disconnect events from `stdin_rx`, with optional per-exec timeout.
 ///
 /// Returns `Ok(exit_code)` where signal termination is encoded as `128 + sig` and
 /// per-exec timeout returns `Ok(124)`.
@@ -243,7 +246,9 @@ where
 
     let exec_deadline = exec_timeout.and_then(|d| Instant::now().checked_add(d));
     let done_flag = Arc::new(AtomicBool::new(false));
+    let aborted_flag = Arc::new(AtomicBool::new(false));
     let tx_done = Arc::clone(&done_flag);
+    let tx_aborted = Arc::clone(&aborted_flag);
     let tx_stream = stream.clone();
 
     let tx_handle = std::thread::Builder::new()
@@ -267,7 +272,7 @@ where
                         if let Ok(eof) = encode_frame(FRAME_STDIN_EOF, 0, &[]) {
                             let _ = tx_stream.write_all_deadline(&eof, exec_deadline);
                         }
-                        return;
+                        // Stay alive to still deliver Signal or Disconnect events!
                     }
                     StdinEvent::Signal(sig_name) => {
                         if let Ok(frame) = encode_frame(FRAME_SIGNAL, 1, sig_name.as_bytes()) {
@@ -276,6 +281,11 @@ where
                                 Some(Instant::now() + Duration::from_millis(200)),
                             );
                         }
+                    }
+                    StdinEvent::Disconnect => {
+                        tx_aborted.store(true, Ordering::Release);
+                        abort_exec(&tx_stream);
+                        return;
                     }
                 }
             }
@@ -329,8 +339,12 @@ where
                 break;
             }
             Err(e) => {
-                stream.reset();
-                loop_err = Some(anyhow!("kwtty stream error before EXIT: {e}"));
+                if aborted_flag.load(Ordering::Acquire) {
+                    loop_err = Some(anyhow!("client disconnected; guest process killed"));
+                } else {
+                    stream.reset();
+                    loop_err = Some(anyhow!("kwtty stream error before EXIT: {e}"));
+                }
                 break;
             }
         }

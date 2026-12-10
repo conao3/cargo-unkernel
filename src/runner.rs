@@ -363,9 +363,19 @@ fn execute_in_vm(
         && !opts.show_diff
         && !opts.commit_cow;
     if can_try_session {
-        let distro_label = resolved_distro.as_deref().unwrap_or("none");
+        let effective_distro = if opts.vm.distro_file.is_some() {
+            None
+        } else {
+            resolved_distro.as_deref()
+        };
+        let distro_label = effective_distro.unwrap_or("none");
         let sess_req = SessionClientRequest {
             distro: distro_label,
+            mount_mode: opts.effective_mount_mode(),
+            memory_mib: opts.vm.effective_mem(effective_distro),
+            cpus: opts.vm.cpus,
+            distro_file: opts.vm.distro_file.as_deref(),
+            bundle_file: opts.vm.bundle.as_deref(),
             mount_plan: &mount_plan,
             program,
             args,

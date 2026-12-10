@@ -120,17 +120,56 @@ fn find_sysroot_rust_lld(sysroot: &Path, host_triple: &str) -> Option<PathBuf> {
     find_in_path("rust-lld")
 }
 
-fn read_cargo_metadata() -> Option<CargoMetadataInfo> {
-    let out = Command::new("cargo")
-        .args(["metadata", "--format-version", "1"])
-        .output()
-        .ok()?;
+fn extract_cargo_flag_value(cargo_args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut i = 0;
+    while i < cargo_args.len() {
+        let tok = cargo_args[i].as_str();
+        if tok == "--" {
+            break;
+        }
+        if let Some(val) = tok.strip_prefix(&prefix) {
+            return Some(val.to_string());
+        }
+        if tok == flag
+            && let Some(val) = cargo_args.get(i + 1)
+        {
+            return Some(val.clone());
+        }
+        i += 1;
+    }
+    None
+}
+
+fn read_cargo_metadata(cargo_args: &[String], offline: bool) -> Option<CargoMetadataInfo> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--format-version", "1"]);
+    if let Some(manifest) = extract_cargo_flag_value(cargo_args, "--manifest-path") {
+        cmd.args(["--manifest-path", &manifest]);
+    }
+    if offline || cargo_args.iter().any(|a| a == "--offline") {
+        cmd.arg("--offline");
+    }
+    if cargo_args.iter().any(|a| a == "--frozen") {
+        cmd.arg("--frozen");
+    } else if cargo_args.iter().any(|a| a == "--locked") {
+        cmd.arg("--locked");
+    }
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     let workspace_root = PathBuf::from(val.get("workspace_root")?.as_str()?);
-    let target_directory = PathBuf::from(val.get("target_directory")?.as_str()?);
+    let target_directory = extract_cargo_flag_value(cargo_args, "--target-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(
+                val.get("target_directory")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("target"),
+            )
+        });
     let has_c_links_dep = val
         .get("packages")
         .and_then(|p| p.as_array())
@@ -222,8 +261,10 @@ fn ensure_zig_cc_shim(cache_dir: &Path, zig_target: &str) -> Result<PathBuf> {
         let content =
             format!("#!/bin/sh\nexec cargo-zigbuild zig cc -- -target {zig_target} \"$@\"\n");
         if fs::read_to_string(&path).ok().as_deref() != Some(content.as_str()) {
-            fs::write(&path, content)?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            let tmp = shim_dir.join(format!("{safe_name}-zigcc.sh.tmp.{}", std::process::id()));
+            fs::write(&tmp, content)?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+            fs::rename(&tmp, &path)?;
         }
         Ok(path)
     }
@@ -467,7 +508,7 @@ pub fn run_cargo_wrapper(
         );
     }
 
-    let meta = read_cargo_metadata();
+    let meta = read_cargo_metadata(cargo_args, opts.run.vm.offline);
     let cache_dir = opts
         .run
         .vm
@@ -508,14 +549,16 @@ pub fn run_cargo_wrapper(
         && !opts.run.commit_cow;
 
     let session_handle = if session_eligible && let Some(ref m) = meta {
-        let resolved_distro = if opts.run.vm.distro == "auto" {
+        let session_distro = if opts.run.vm.distro_file.is_some() || opts.run.vm.distro == "none" {
+            None
+        } else if opts.run.vm.distro == "auto" {
             if target.contains("gnu") {
-                "debian"
+                Some("debian".to_string())
             } else {
-                "alpine"
+                Some("alpine".to_string())
             }
         } else {
-            opts.run.vm.distro.as_str()
+            Some(opts.run.vm.distro.clone())
         };
         let extra_mounts: Vec<MountSpec> = opts
             .run
@@ -525,20 +568,18 @@ pub fn run_cargo_wrapper(
             .collect::<Result<_>>()?;
         let mirror = cfg!(unix) && !opts.run.no_mirror_paths;
         let ws_canon = canonicalize_best_effort(&m.workspace_root);
+        let ws_logical = (m.workspace_root != ws_canon).then_some(m.workspace_root.as_path());
         let tgt_canon = canonicalize_best_effort(&m.target_directory);
+        let mount_mode = opts.run.effective_mount_mode();
         let session_mounts = build_session_mounts(
             &ws_canon,
+            ws_logical,
             &tgt_canon,
             &target,
-            opts.run.effective_mount_mode(),
+            mount_mode,
             &extra_mounts,
             mirror,
         );
-        let session_distro = if resolved_distro == "none" {
-            None
-        } else {
-            Some(resolved_distro.to_string())
-        };
         let mem = opts.run.vm.effective_mem(session_distro.as_deref());
         let vm_cfg = VmConfig {
             memory_mib: mem,
@@ -567,7 +608,7 @@ pub fn run_cargo_wrapper(
                 rebuild: opts.run.vm.rebuild_snapshot,
                 verbose: opts.run.vm.verbose,
             };
-            match SessionServerHandle::start(vm_cfg, opts.isolation, snap_opts) {
+            match SessionServerHandle::start(vm_cfg, mount_mode, opts.isolation, snap_opts) {
                 Ok(h) => {
                     if opts.run.vm.verbose {
                         eprintln!(
@@ -596,6 +637,11 @@ pub fn run_cargo_wrapper(
     let current_exe =
         std::env::current_exe().context("failed to determine cargo-unkernel executable path")?;
 
+    const NEXTEST_SUBCOMMANDS: &[&str] =
+        &["run", "list", "archive", "show-config", "self", "debug"];
+    let mut remaining_cargo_args: &[String] = cargo_args;
+    let mut nextest_accepts_build_flags = true;
+
     let mut cmd = if linker.use_cargo_zigbuild_subcmd {
         let mut c = Command::new("cargo-zigbuild");
         c.arg("zigbuild");
@@ -617,10 +663,14 @@ pub fn run_cargo_wrapper(
             }
             CargoWrapKind::Nextest => {
                 c.arg("nextest");
-                if !cargo_args
-                    .first()
-                    .is_some_and(|a| a == "run" || a == "list")
+                if let Some(first) = cargo_args.first()
+                    && NEXTEST_SUBCOMMANDS.contains(&first.as_str())
                 {
+                    c.arg(first);
+                    nextest_accepts_build_flags =
+                        matches!(first.as_str(), "run" | "list" | "archive");
+                    remaining_cargo_args = &cargo_args[1..];
+                } else {
                     c.arg("run");
                 }
             }
@@ -628,27 +678,32 @@ pub fn run_cargo_wrapper(
         c
     };
 
-    if explicit_target.is_none() {
+    let inject_build_flags = kind != CargoWrapKind::Nextest || nextest_accepts_build_flags;
+
+    if inject_build_flags && explicit_target.is_none() {
         cmd.arg("--target");
         cmd.arg(linker.zig_target_suffix.as_deref().unwrap_or(&target));
     }
 
-    if opts.run.vm.offline && !cargo_args.iter().any(|a| a == "--offline") {
+    if inject_build_flags && opts.run.vm.offline && !cargo_args.iter().any(|a| a == "--offline") {
         cmd.arg("--offline");
     }
 
-    // Inject runner via `--config target.<triple>.runner=[...]` (space-safe on Windows/macOS).
-    if kind != CargoWrapKind::Build {
+    // Quote the target key so targets containing dots (e.g. `aarch64-unknown-linux-gnu.2.36`) parse cleanly.
+    let quoted_target = toml_escape_string(&target);
+
+    // Inject runner via `--config target."<triple>".runner=[...]` (space-safe on Windows/macOS).
+    if inject_build_flags && kind != CargoWrapKind::Build {
         let runner_cfg = format!(
-            "target.{target}.runner=[{}]",
+            "target.{quoted_target}.runner=[{}]",
             toml_escape_string(&current_exe.to_string_lossy())
         );
         cmd.args(["--config", &runner_cfg]);
     }
 
-    if let Some(ref linker_path) = linker.linker_path {
+    if inject_build_flags && let Some(ref linker_path) = linker.linker_path {
         let linker_cfg = format!(
-            "target.{target}.linker={}",
+            "target.{quoted_target}.linker={}",
             toml_escape_string(&linker_path.to_string_lossy())
         );
         cmd.args(["--config", &linker_cfg]);
@@ -665,19 +720,27 @@ pub fn run_cargo_wrapper(
         cmd.env(TARGET_DIR_ENV, &m.target_directory);
     }
 
-    // Forward all runner flags cleanly via `CARGO_UNKERNEL_OPTS`.
+    // Forward all runner flags cleanly via `CARGO_UNKERNEL_OPTS` (explicitly clear inherited value when empty).
     if !forwarded_runner_args.is_empty() {
         let json = serde_json::to_string(forwarded_runner_args)?;
         cmd.env(CARGO_UNKERNEL_OPTS_ENV, json);
+    } else {
+        cmd.env_remove(CARGO_UNKERNEL_OPTS_ENV);
     }
 
+    // Explicitly clear inherited `CARGO_UNKERNEL_SESSION_*` when no session is active so child
+    // `--no-session` or `--cow` runs cannot accidentally route into a parent session VM.
     if let Some(ref sess) = session_handle {
         cmd.env(SESSION_ADDR_ENV, &sess.addr);
         cmd.env(SESSION_TOKEN_ENV, &sess.token);
         cmd.env(SESSION_VERSION_ENV, &sess.version);
+    } else {
+        cmd.env_remove(SESSION_ADDR_ENV);
+        cmd.env_remove(SESSION_TOKEN_ENV);
+        cmd.env_remove(SESSION_VERSION_ENV);
     }
 
-    cmd.args(cargo_args);
+    cmd.args(remaining_cargo_args);
 
     let status = cmd
         .status()

@@ -4,7 +4,7 @@
 //! cache) alive for the duration of a single Cargo invocation so multi-binary test suites pay
 //! the kernel/snapshot load cost only once instead of once per test binary.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,17 +16,19 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use unkernel_rs::{ExecOptions, MountSpec, RamSnapshot, Vm, VmConfig, default_cache_dir};
 
-use crate::cli::SessionIsolation;
+use crate::cli::{MountMode, SessionIsolation};
 use crate::kwtty_client::{StdinEvent, run_exec_streaming};
-use crate::paths::{MountPlan, safe_mirror_guest_path};
+use crate::paths::{MountPlan, canonicalize_best_effort, safe_mirror_guest_path};
 use crate::snapshot::{SnapshotOptions, load_or_create_base_snapshot};
 
 pub const SESSION_ADDR_ENV: &str = "CARGO_UNKERNEL_SESSION_ADDR";
 pub const SESSION_TOKEN_ENV: &str = "CARGO_UNKERNEL_SESSION_TOKEN";
 pub const SESSION_VERSION_ENV: &str = "CARGO_UNKERNEL_SESSION_VERSION";
 
-const PROTOCOL_VERSION: u32 = 1;
+const PROTOCOL_VERSION: u32 = 2;
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const STDIN_CHANNEL_BOUND: usize = 64;
 
 // Wire frame tags
 const TAG_HELLO: u8 = 1;
@@ -37,20 +39,52 @@ const TAG_STDOUT: u8 = 5;
 const TAG_STDERR: u8 = 6;
 const TAG_EXIT: u8 = 7;
 const TAG_ERROR: u8 = 8;
+/// Explicit server acknowledgement sent BEFORE execution begins (and before the client
+/// spawns its stdin reader thread), preventing stdin loss or double-execution on fallback.
+const TAG_READY: u8 = 9;
+/// Explicit pre-execution decline (policy/mount mismatch): client falls back cleanly to standalone.
+const TAG_FALLBACK: u8 = 10;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RequestedMount {
+    host_path: PathBuf,
+    guest_path: String,
+    read_only: bool,
+    copy_on_write: bool,
+}
+
+impl RequestedMount {
+    fn from_spec(m: &MountSpec) -> Self {
+        Self {
+            host_path: canonicalize_best_effort(&m.host_path),
+            guest_path: m.guest_path.trim_end_matches('/').to_string(),
+            read_only: m.read_only,
+            copy_on_write: m.copy_on_write,
+        }
+    }
+
+    fn mode_key(&self) -> (bool, bool) {
+        (self.read_only, self.copy_on_write)
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct HelloRequest {
     version: u32,
     token: String,
     distro: String,
+    mount_mode: String,
+    memory_mib: u32,
+    cpus: u32,
+    distro_file: Option<PathBuf>,
+    bundle_file: Option<PathBuf>,
     program: String,
     args: Vec<String>,
     cwd: String,
     user: Option<String>,
     env: BTreeMap<String, String>,
     timeout_ms: Option<u64>,
-    /// Any additional read-only host directories required (e.g., doctest temp binary dir).
-    extra_ro_mounts: Vec<(PathBuf, String)>,
+    requested_mounts: Vec<RequestedMount>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -95,11 +129,11 @@ fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<(u8, Vec<u8>)>> {
     Ok(Some((tag, payload)))
 }
 
-fn generate_token_hex() -> Result<String> {
+fn generate_random_hex(len_bytes: usize) -> Result<String> {
     let rng = SystemRandom::new();
-    let mut bytes = [0u8; 32];
+    let mut bytes = vec![0u8; len_bytes];
     rng.fill(&mut bytes)
-        .map_err(|_| anyhow!("failed to generate CSPRNG session token"))?;
+        .map_err(|_| anyhow!("failed to generate CSPRNG random bytes"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -118,11 +152,16 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 mod transport {
     use std::fs;
     use std::io;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
 
-    use anyhow::{Context, Result};
+    use anyhow::{Context, Result, bail};
+
+    use super::generate_random_hex;
+
+    /// Conservative `sun_path` ceiling (macOS limit is 104 bytes including NUL).
+    const MAX_UNIX_SOCK_PATH_BYTES: usize = 96;
 
     pub struct Listener {
         inner: UnixListener,
@@ -132,31 +171,53 @@ mod transport {
 
     pub type Stream = UnixStream;
 
-    pub fn bind(cache_root: &Path) -> Result<Listener> {
-        let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
+    fn current_uid() -> u32 {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        unsafe { geteuid() }
+    }
+
+    fn pick_short_sock_dir(cache_root: &Path, dir_name: &str) -> PathBuf {
+        let primary_parent = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| cache_root.to_path_buf())
-            .join("cargo-unkernel")
-            .join(format!(
-                "sess-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-        fs::create_dir_all(&base_dir)
-            .with_context(|| format!("create session dir {}", base_dir.display()))?;
-        let _ = fs::set_permissions(&base_dir, fs::Permissions::from_mode(0o700));
-        let sock_path = base_dir.join("session.sock");
+            .unwrap_or_else(|| cache_root.to_path_buf());
+        let primary_dir = primary_parent.join(dir_name);
+        let primary_sock = primary_dir.join("s.sock");
+        if primary_sock.as_os_str().len() <= MAX_UNIX_SOCK_PATH_BYTES {
+            return primary_dir;
+        }
+        PathBuf::from("/tmp").join(dir_name)
+    }
+
+    pub fn bind(cache_root: &Path) -> Result<Listener> {
+        let rand_suffix = generate_random_hex(4)?;
+        let dir_name = format!("cu-{}-{rand_suffix}", std::process::id());
+        let sock_dir = pick_short_sock_dir(cache_root, &dir_name);
+
+        fs::create_dir_all(&sock_dir)
+            .with_context(|| format!("create session dir {}", sock_dir.display()))?;
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0700 session dir {}", sock_dir.display()))?;
+
+        let meta = fs::symlink_metadata(&sock_dir)?;
+        if !meta.file_type().is_dir() || meta.uid() != current_uid() || (meta.mode() & 0o077) != 0 {
+            bail!(
+                "session directory {} failed ownership/permission check",
+                sock_dir.display()
+            );
+        }
+
+        let sock_path = sock_dir.join("s.sock");
         let inner = UnixListener::bind(&sock_path)
             .with_context(|| format!("bind session socket {}", sock_path.display()))?;
-        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 0600 session socket {}", sock_path.display()))?;
         inner.set_nonblocking(true)?;
         Ok(Listener {
             inner,
-            sock_dir: base_dir,
+            sock_dir,
             addr: sock_path.to_string_lossy().into_owned(),
         })
     }
@@ -226,25 +287,50 @@ mod transport {
     }
 }
 
-struct SessionState {
-    token: String,
+struct SessionPolicy {
     distro: String,
-    isolation: SessionIsolation,
-    base_snapshot: RamSnapshot,
-    /// Shared long-lived VM when `isolation == SessionIsolation::Session`.
-    shared_vm: Mutex<Option<SharedVm>>,
+    mount_mode: String,
+    memory_mib: u32,
+    cpus: u32,
+    distro_file: Option<PathBuf>,
+    bundle_file: Option<PathBuf>,
 }
 
+type MountEntry = (PathBuf, (bool, bool));
+type MountTable = HashMap<String, MountEntry>;
+
+/// Shared VM with its own mount table lock so `run_exec_streaming(&vm, ...)` runs
+/// lock-free and concurrently across parallel `cargo nextest` test processes.
 struct SharedVm {
-    vm: Vm,
-    mounted_guests: HashSet<String>,
+    vm: Arc<Vm>,
+    /// `guest_path` -> `(canonical_host_path, (read_only, copy_on_write))`
+    mounted: Mutex<MountTable>,
 }
 
 impl SharedVm {
-    fn shutdown(self) {
-        self.vm.pause();
-        self.vm.shutdown();
+    fn from_vm(vm: Vm, initial_mounts: &[MountSpec]) -> Self {
+        let mut map = HashMap::new();
+        for m in initial_mounts {
+            let rm = RequestedMount::from_spec(m);
+            map.insert(rm.guest_path.clone(), (rm.host_path.clone(), rm.mode_key()));
+        }
+        Self {
+            vm: Arc::new(vm),
+            mounted: Mutex::new(map),
+        }
     }
+}
+
+struct SessionState {
+    token: String,
+    policy: SessionPolicy,
+    isolation: SessionIsolation,
+    base_snapshot: RamSnapshot,
+    initial_mounts: Vec<MountSpec>,
+    /// Shared VM (`Arc` cloned out before exec so `stop_inner` is never blocked by running tests).
+    shared_vm: Mutex<Option<Arc<SharedVm>>>,
+    /// Active `--isolation binary` VMs tracked so `stop_inner` shuts them down promptly on exit.
+    active_binary_vms: Mutex<Vec<Arc<Vm>>>,
 }
 
 /// Handle to a running in-process session server. Dropping shuts down the listener and VMs.
@@ -262,6 +348,7 @@ impl SessionServerHandle {
     /// `--isolation binary`) and initial workspace/target mounts.
     pub fn start(
         base_cfg: VmConfig,
+        mount_mode: MountMode,
         isolation: SessionIsolation,
         snap_opts: SnapshotOptions,
     ) -> Result<Self> {
@@ -270,6 +357,22 @@ impl SessionServerHandle {
             .clone()
             .unwrap_or_else(|| "none".to_string());
         let cache_root = base_cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
+        let initial_mounts = base_cfg.mounts.clone();
+
+        let policy = SessionPolicy {
+            distro: distro_name,
+            mount_mode: mount_mode.as_str().to_string(),
+            memory_mib: base_cfg.memory_mib,
+            cpus: base_cfg.cpus,
+            distro_file: base_cfg
+                .distro_file
+                .as_deref()
+                .map(canonicalize_best_effort),
+            bundle_file: base_cfg
+                .bundle_file
+                .as_deref()
+                .map(canonicalize_best_effort),
+        };
 
         let (base_snapshot, _snap_path, _hit) = load_or_create_base_snapshot(&base_cfg, snap_opts)?;
 
@@ -277,27 +380,24 @@ impl SessionServerHandle {
             let vm = base_snapshot
                 .restore(None, None)
                 .map_err(|e| anyhow!("failed to restore session VM: {e:#}"))?;
-            let mounted_guests: HashSet<String> = base_cfg
-                .mounts
-                .iter()
-                .map(|m| m.guest_path.trim_end_matches('/').to_string())
-                .collect();
-            Some(SharedVm { vm, mounted_guests })
+            Some(Arc::new(SharedVm::from_vm(vm, &initial_mounts)))
         } else {
             None
         };
 
-        let token = generate_token_hex()?;
+        let token = generate_random_hex(32)?;
         let listener = transport::bind(&cache_root)?;
         let addr = listener.addr().to_string();
         let stop = Arc::new(AtomicBool::new(false));
 
         let state = Arc::new(SessionState {
             token: token.clone(),
-            distro: distro_name,
+            policy,
             isolation,
             base_snapshot,
+            initial_mounts,
             shared_vm: Mutex::new(initial_shared),
+            active_binary_vms: Mutex::new(Vec::new()),
         });
 
         let stop_bg = Arc::clone(&stop);
@@ -319,7 +419,10 @@ impl SessionServerHandle {
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(5));
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            // Keep accept loop alive across transient errors (e.g. EMFILE/EINTR).
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
                     }
                 }
                 drop(listener);
@@ -345,10 +448,19 @@ impl SessionServerHandle {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        // Take the `Arc<SharedVm>` without waiting for any in-flight exec: `vm.pause(); vm.shutdown()`
+        // immediately terminates any lingering guest processes and unblocks `read_frame`.
         if let Ok(mut guard) = self.state.shared_vm.lock()
             && let Some(shared) = guard.take()
         {
-            shared.shutdown();
+            shared.vm.pause();
+            shared.vm.shutdown();
+        }
+        if let Ok(mut guard) = self.state.active_binary_vms.lock() {
+            for vm in guard.drain(..) {
+                vm.pause();
+                vm.shutdown();
+            }
         }
     }
 }
@@ -359,7 +471,73 @@ impl Drop for SessionServerHandle {
     }
 }
 
+fn check_policy_matches(policy: &SessionPolicy, req: &HelloRequest) -> Option<String> {
+    if req.distro != policy.distro {
+        return Some(format!(
+            "distro mismatch (session={}, requested={})",
+            policy.distro, req.distro
+        ));
+    }
+    if req.mount_mode != policy.mount_mode {
+        return Some(format!(
+            "mount_mode mismatch (session={}, requested={})",
+            policy.mount_mode, req.mount_mode
+        ));
+    }
+    if req.memory_mib != policy.memory_mib || req.cpus != policy.cpus {
+        return Some(format!(
+            "resource mismatch (session={}MiB/{}cpu, requested={}MiB/{}cpu)",
+            policy.memory_mib, policy.cpus, req.memory_mib, req.cpus
+        ));
+    }
+    if req.distro_file != policy.distro_file || req.bundle_file != policy.bundle_file {
+        return Some("custom distro_file/bundle_file mismatch".to_string());
+    }
+    None
+}
+
+/// Ensure every client-requested mount is satisfied identically on `vm` (attaching missing
+/// `:ro` mounts on demand if no conflicting guest path is already mounted).
+/// Returns `Ok(())` if satisfied, or `Err(reason)` if the client must fall back to standalone.
+fn verify_and_attach_mounts(
+    vm: &Vm,
+    mounted: &mut MountTable,
+    requested: &[RequestedMount],
+) -> std::result::Result<(), String> {
+    // First validate all requested mounts before mutating anything.
+    let mut to_attach_ro: Vec<&RequestedMount> = Vec::new();
+    for rm in requested {
+        if let Some((existing_host, existing_mode)) = mounted.get(&rm.guest_path) {
+            if existing_host != &rm.host_path || *existing_mode != rm.mode_key() {
+                return Err(format!(
+                    "mount conflict at {} (session={}, requested={})",
+                    rm.guest_path,
+                    existing_host.display(),
+                    rm.host_path.display()
+                ));
+            }
+        } else if rm.read_only && !rm.copy_on_write && rm.host_path.is_dir() {
+            to_attach_ro.push(rm);
+        } else {
+            return Err(format!(
+                "requested writable/missing mount {} -> {} is not pre-mounted in session",
+                rm.host_path.display(),
+                rm.guest_path
+            ));
+        }
+    }
+
+    for rm in to_attach_ro {
+        vm.mount(&rm.host_path, &rm.guest_path, true)
+            .map_err(|e| format!("failed to attach ro mount {}: {e:#}", rm.guest_path))?;
+        mounted.insert(rm.guest_path.clone(), (rm.host_path.clone(), rm.mode_key()));
+    }
+    Ok(())
+}
+
 fn handle_connection(mut stream: transport::Stream, state: &SessionState) {
+    // Bound pre-authentication read so idle local connections cannot park threads forever.
+    let _ = stream.set_read_timeout(Some(PRE_AUTH_TIMEOUT));
     let mut reader = match stream.try_clone() {
         Ok(r) => r,
         Err(_) => return,
@@ -369,6 +547,9 @@ fn handle_connection(mut stream: transport::Stream, state: &SessionState) {
         Ok(Some((TAG_HELLO, bytes))) => bytes,
         _ => return,
     };
+    let _ = reader.set_read_timeout(None);
+    let _ = stream.set_read_timeout(None);
+
     let req: HelloRequest = match serde_json::from_slice(&hello_payload) {
         Ok(r) => r,
         Err(e) => {
@@ -382,42 +563,124 @@ fn handle_connection(mut stream: transport::Stream, state: &SessionState) {
         let _ = write_frame(&mut stream, TAG_ERROR, b"unauthorized or protocol mismatch");
         return;
     }
-    if req.distro != state.distro {
-        let _ = write_frame(
-            &mut stream,
-            TAG_ERROR,
-            format!(
-                "distro mismatch (session={}, requested={})",
-                state.distro, req.distro
-            )
-            .as_bytes(),
-        );
+    if let Some(reason) = check_policy_matches(&state.policy, &req) {
+        let _ = write_frame(&mut stream, TAG_FALLBACK, reason.as_bytes());
         return;
     }
 
-    let (stdin_tx, stdin_rx) = mpsc::channel::<StdinEvent>();
+    // Prepare VM and verify/attach all requested mounts BEFORE sending `TAG_READY`.
+    enum PreparedVm {
+        Shared(Arc<Vm>),
+        Isolated(Arc<Vm>),
+    }
+
+    let prepared = match state.isolation {
+        SessionIsolation::Session => {
+            let shared = {
+                let mut guard = state.shared_vm.lock().unwrap();
+                if guard.is_none() {
+                    match state.base_snapshot.restore(None, None) {
+                        Ok(vm) => {
+                            *guard = Some(Arc::new(SharedVm::from_vm(vm, &state.initial_mounts)));
+                        }
+                        Err(e) => {
+                            let _ = write_frame(
+                                &mut stream,
+                                TAG_FALLBACK,
+                                format!("session VM restore failed: {e:#}").as_bytes(),
+                            );
+                            return;
+                        }
+                    }
+                }
+                Arc::clone(guard.as_ref().unwrap())
+            };
+
+            let mount_check = {
+                let mut mguard = shared.mounted.lock().unwrap();
+                verify_and_attach_mounts(&shared.vm, &mut mguard, &req.requested_mounts)
+            };
+            if let Err(reason) = mount_check {
+                let _ = write_frame(&mut stream, TAG_FALLBACK, reason.as_bytes());
+                return;
+            }
+            PreparedVm::Shared(Arc::clone(&shared.vm))
+        }
+        SessionIsolation::Binary => {
+            let vm = match state.base_snapshot.restore(None, None) {
+                Ok(v) => Arc::new(v),
+                Err(e) => {
+                    let _ = write_frame(
+                        &mut stream,
+                        TAG_FALLBACK,
+                        format!("in-memory snapshot restore failed: {e:#}").as_bytes(),
+                    );
+                    return;
+                }
+            };
+            let mut mounted = HashMap::new();
+            for m in &state.initial_mounts {
+                let rm = RequestedMount::from_spec(m);
+                mounted.insert(rm.guest_path.clone(), (rm.host_path.clone(), rm.mode_key()));
+            }
+            if let Err(reason) = verify_and_attach_mounts(&vm, &mut mounted, &req.requested_mounts)
+            {
+                vm.pause();
+                vm.shutdown();
+                let _ = write_frame(&mut stream, TAG_FALLBACK, reason.as_bytes());
+                return;
+            }
+            state
+                .active_binary_vms
+                .lock()
+                .unwrap()
+                .push(Arc::clone(&vm));
+            PreparedVm::Isolated(vm)
+        }
+    };
+
+    // Acknowledge readiness so the client now knows execution is committed and starts forwarding stdin.
+    if write_frame(&mut stream, TAG_READY, &[]).is_err() {
+        if let PreparedVm::Isolated(vm) = prepared {
+            reap_isolated_vm(state, vm);
+        }
+        return;
+    }
+
+    // Bounded stdin channel + disconnect detector: stays alive AFTER `TAG_STDIN_EOF` so an
+    // unexpected client kill (SIGKILL/SIGTERM) sends `StdinEvent::Disconnect` -> kills guest!
+    let (stdin_tx, stdin_rx) = mpsc::sync_channel::<StdinEvent>(STDIN_CHANNEL_BOUND);
+    let exec_finished = Arc::new(AtomicBool::new(false));
+    let rx_done = Arc::clone(&exec_finished);
     let _rx_thread = std::thread::Builder::new()
         .name("cargo-unkernel-session-rx".into())
         .spawn(move || {
-            while let Ok(Some((tag, payload))) = read_frame(&mut reader) {
-                match tag {
-                    TAG_STDIN => {
+            loop {
+                match read_frame(&mut reader) {
+                    Ok(Some((TAG_STDIN, payload))) => {
                         if stdin_tx.send(StdinEvent::Data(payload)).is_err() {
-                            break;
+                            return;
                         }
                     }
-                    TAG_STDIN_EOF => {
-                        let _ = stdin_tx.send(StdinEvent::Eof);
-                        break;
+                    Ok(Some((TAG_STDIN_EOF, _))) => {
+                        if stdin_tx.send(StdinEvent::Eof).is_err() {
+                            return;
+                        }
+                        // Do NOT break: keep waiting on socket to detect abrupt client disconnect!
                     }
-                    TAG_SIGNAL => {
+                    Ok(Some((TAG_SIGNAL, payload))) => {
                         let sig = String::from_utf8_lossy(&payload).into_owned();
                         let _ = stdin_tx.send(StdinEvent::Signal(sig));
                     }
-                    _ => {}
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => {
+                        if !rx_done.load(Ordering::Acquire) {
+                            let _ = stdin_tx.send(StdinEvent::Disconnect);
+                        }
+                        return;
+                    }
                 }
             }
-            let _ = stdin_tx.send(StdinEvent::Eof);
         });
 
     let mut exec_opts = ExecOptions::new(&req.program, req.args.iter().map(String::as_str));
@@ -430,137 +693,75 @@ fn handle_connection(mut stream: transport::Stream, state: &SessionState) {
     let writer = Arc::new(Mutex::new(stream));
     let t0 = Instant::now();
 
-    let run_result: Result<(i32, &'static str)> = match state.isolation {
-        SessionIsolation::Session => {
-            // Attach any on-demand read-only mounts (e.g. doctest temp directories) under lock,
-            // then run the binary on the shared session VM.
-            let mut guard = state.shared_vm.lock().unwrap();
-            if guard.is_none() {
-                match state.base_snapshot.restore(None, None) {
-                    Ok(vm) => {
-                        *guard = Some(SharedVm {
-                            vm,
-                            mounted_guests: HashSet::new(),
-                        });
-                    }
-                    Err(e) => {
-                        let _ = write_frame(
-                            &mut *writer.lock().unwrap(),
-                            TAG_ERROR,
-                            format!("session VM restore failed: {e:#}").as_bytes(),
-                        );
-                        return;
-                    }
-                }
-            }
-            let shared = guard.as_mut().unwrap();
-            let mut mount_err = None;
-            for (host_dir, guest_dir) in &req.extra_ro_mounts {
-                let norm = guest_dir.trim_end_matches('/').to_string();
-                if !shared.mounted_guests.contains(&norm) && host_dir.is_dir() {
-                    if let Err(e) = shared.vm.mount(host_dir, guest_dir, true) {
-                        mount_err = Some(anyhow!(
-                            "failed to attach ro mount {}->{}: {e:#}",
-                            host_dir.display(),
-                            guest_dir
-                        ));
-                        break;
-                    }
-                    shared.mounted_guests.insert(norm);
-                }
-            }
-            if let Some(err) = mount_err {
-                Err(err)
-            } else {
-                let w_out = Arc::clone(&writer);
-                let w_err = Arc::clone(&writer);
-                run_exec_streaming(
-                    &shared.vm,
-                    &exec_opts,
-                    stdin_rx,
-                    exec_timeout,
-                    move |chunk| {
-                        write_frame(&mut *w_out.lock().unwrap(), TAG_STDOUT, chunk)
-                            .context("write session stdout")
-                    },
-                    move |chunk| {
-                        write_frame(&mut *w_err.lock().unwrap(), TAG_STDERR, chunk)
-                            .context("write session stderr")
-                    },
-                )
-                .map(|code| (code, "session-shared"))
-            }
-        }
-        SessionIsolation::Binary => {
-            // Fresh pristine VM restored from the in-memory RamSnapshot (0 ms disk/cwasm).
-            match state.base_snapshot.restore(None, None) {
-                Ok(vm) => {
-                    let mut setup_err = None;
-                    for (host_dir, guest_dir) in &req.extra_ro_mounts {
-                        if host_dir.is_dir()
-                            && let Err(e) = vm.mount(host_dir, guest_dir, true)
-                        {
-                            setup_err = Some(anyhow!("attach ro mount failed: {e:#}"));
-                            break;
-                        }
-                    }
-                    let res = if let Some(err) = setup_err {
-                        Err(err)
-                    } else {
-                        let w_out = Arc::clone(&writer);
-                        let w_err = Arc::clone(&writer);
-                        run_exec_streaming(
-                            &vm,
-                            &exec_opts,
-                            stdin_rx,
-                            exec_timeout,
-                            move |chunk| {
-                                write_frame(&mut *w_out.lock().unwrap(), TAG_STDOUT, chunk)
-                                    .context("write session stdout")
-                            },
-                            move |chunk| {
-                                write_frame(&mut *w_err.lock().unwrap(), TAG_STDERR, chunk)
-                                    .context("write session stderr")
-                            },
-                        )
-                        .map(|code| (code, "session-isolated"))
-                    };
-                    // Reap VM on a background thread so client exit isn't delayed.
-                    let _ = std::thread::Builder::new()
-                        .name("cargo-unkernel-reaper".into())
-                        .spawn(move || {
-                            vm.pause();
-                            vm.shutdown();
-                        });
-                    res
-                }
-                Err(e) => Err(anyhow!("in-memory snapshot restore failed: {e:#}")),
-            }
-        }
+    let (vm_ref, mode_label) = match &prepared {
+        PreparedVm::Shared(vm) => (vm.as_ref(), "session-shared"),
+        PreparedVm::Isolated(vm) => (vm.as_ref(), "session-isolated"),
     };
 
+    let w_out = Arc::clone(&writer);
+    let w_err = Arc::clone(&writer);
+    let run_result = run_exec_streaming(
+        vm_ref,
+        &exec_opts,
+        stdin_rx,
+        exec_timeout,
+        move |chunk| {
+            write_frame(&mut *w_out.lock().unwrap(), TAG_STDOUT, chunk)
+                .context("write session stdout")
+        },
+        move |chunk| {
+            write_frame(&mut *w_err.lock().unwrap(), TAG_STDERR, chunk)
+                .context("write session stderr")
+        },
+    );
+
+    exec_finished.store(true, Ordering::Release);
     let exec_ms = t0.elapsed().as_millis() as u64;
-    let mut guard = writer.lock().unwrap();
-    match run_result {
-        Ok((code, mode)) => {
-            let resp = ExitResponse {
-                code,
-                exec_ms,
-                mode: mode.to_string(),
-            };
-            if let Ok(bytes) = serde_json::to_vec(&resp) {
-                let _ = write_frame(&mut *guard, TAG_EXIT, &bytes);
+
+    {
+        let mut guard = writer.lock().unwrap();
+        match run_result {
+            Ok(code) => {
+                let resp = ExitResponse {
+                    code,
+                    exec_ms,
+                    mode: mode_label.to_string(),
+                };
+                if let Ok(bytes) = serde_json::to_vec(&resp) {
+                    let _ = write_frame(&mut *guard, TAG_EXIT, &bytes);
+                }
+            }
+            Err(err) => {
+                let _ = write_frame(&mut *guard, TAG_ERROR, format!("{err:#}").as_bytes());
             }
         }
-        Err(err) => {
-            let _ = write_frame(&mut *guard, TAG_ERROR, format!("{err:#}").as_bytes());
-        }
     }
+
+    if let PreparedVm::Isolated(vm) = prepared {
+        reap_isolated_vm(state, vm);
+    }
+}
+
+fn reap_isolated_vm(state: &SessionState, vm: Arc<Vm>) {
+    if let Ok(mut list) = state.active_binary_vms.lock() {
+        list.retain(|entry| !Arc::ptr_eq(entry, &vm));
+    }
+    let _ = std::thread::Builder::new()
+        .name("cargo-unkernel-reaper".into())
+        .spawn(move || {
+            vm.pause();
+            vm.shutdown();
+        });
 }
 
 /// Parameters for forwarding an execution to an active session server.
 pub struct SessionClientRequest<'a> {
     pub distro: &'a str,
+    pub mount_mode: MountMode,
+    pub memory_mib: u32,
+    pub cpus: u32,
+    pub distro_file: Option<&'a Path>,
+    pub bundle_file: Option<&'a Path>,
     pub mount_plan: &'a MountPlan,
     pub program: &'a str,
     pub args: &'a [String],
@@ -574,7 +775,7 @@ pub struct SessionClientRequest<'a> {
 /// Attempt to execute via an active parent session server (`CARGO_UNKERNEL_SESSION_ADDR`).
 ///
 /// Returns `Ok(Some(exit_code))` if handled by the session server, or `Ok(None)` if no
-/// compatible session server is active (caller should fall back to standalone boot).
+/// compatible session server accepted the request (stdin is untouched; caller falls back cleanly).
 pub fn try_run_via_session(req: &SessionClientRequest<'_>) -> Result<Option<i32>> {
     let Ok(addr) = std::env::var(SESSION_ADDR_ENV) else {
         return Ok(None);
@@ -600,32 +801,60 @@ pub fn try_run_via_session(req: &SessionClientRequest<'_>) -> Result<Option<i32>
         }
     };
 
-    let extra_ro_mounts: Vec<(PathBuf, String)> = req
+    let requested_mounts: Vec<RequestedMount> = req
         .mount_plan
         .mounts
         .iter()
-        .filter(|m| m.read_only && !m.copy_on_write)
-        .map(|m| (m.host_path.clone(), m.guest_path.clone()))
+        .map(RequestedMount::from_spec)
         .collect();
 
     let hello = HelloRequest {
         version: PROTOCOL_VERSION,
         token,
         distro: req.distro.to_string(),
+        mount_mode: req.mount_mode.as_str().to_string(),
+        memory_mib: req.memory_mib,
+        cpus: req.cpus,
+        distro_file: req.distro_file.map(canonicalize_best_effort),
+        bundle_file: req.bundle_file.map(canonicalize_best_effort),
         program: req.program.to_string(),
         args: req.args.to_vec(),
         cwd: req.cwd.to_string(),
         user: req.user.map(str::to_string),
         env: req.env.clone(),
         timeout_ms: req.timeout_ms,
-        extra_ro_mounts,
+        requested_mounts,
     };
     let hello_bytes = serde_json::to_vec(&hello)?;
     if write_frame(&mut stream, TAG_HELLO, &hello_bytes).is_err() {
         return Ok(None);
     }
 
-    // Spawn host stdin forwarder to session server.
+    // Wait for explicit `TAG_READY` BEFORE touching host stdin or committing to session execution!
+    match read_frame(&mut stream) {
+        Ok(Some((TAG_READY, _))) => {}
+        Ok(Some((TAG_FALLBACK, payload))) => {
+            if req.verbose {
+                eprintln!(
+                    "[cargo-unkernel] session declined ({}); falling back to standalone",
+                    String::from_utf8_lossy(&payload)
+                );
+            }
+            return Ok(None);
+        }
+        Ok(Some((TAG_ERROR, payload))) => {
+            if req.verbose {
+                eprintln!(
+                    "[cargo-unkernel] session rejected ({}); falling back to standalone",
+                    String::from_utf8_lossy(&payload)
+                );
+            }
+            return Ok(None);
+        }
+        _ => return Ok(None),
+    }
+
+    // Committed to session execution: start host stdin forwarder now (never leaks on fallback).
     if let Ok(mut tx_stream) = stream.try_clone() {
         let _ = std::thread::Builder::new()
             .name("cargo-unkernel-client-stdin".into())
@@ -644,17 +873,14 @@ pub fn try_run_via_session(req: &SessionClientRequest<'_>) -> Result<Option<i32>
             });
     }
 
-    let mut received_any_output = false;
     loop {
         match read_frame(&mut stream) {
             Ok(Some((TAG_STDOUT, payload))) => {
-                received_any_output = true;
                 let mut out = io::stdout().lock();
                 let _ = out.write_all(&payload);
                 let _ = out.flush();
             }
             Ok(Some((TAG_STDERR, payload))) => {
-                received_any_output = true;
                 let mut err = io::stderr().lock();
                 let _ = err.write_all(&payload);
                 let _ = err.flush();
@@ -672,70 +898,84 @@ pub fn try_run_via_session(req: &SessionClientRequest<'_>) -> Result<Option<i32>
             }
             Ok(Some((TAG_ERROR, payload))) => {
                 let msg = String::from_utf8_lossy(&payload).into_owned();
-                if !received_any_output && msg.contains("distro mismatch") {
-                    if req.verbose {
-                        eprintln!("[cargo-unkernel] session {msg}; falling back to standalone");
-                    }
-                    return Ok(None);
-                }
                 bail!("session server error: {msg}");
             }
             Ok(Some(_)) => {}
             Ok(None) => {
-                if !received_any_output {
-                    return Ok(None);
-                }
                 bail!("session server closed connection before EXIT");
             }
             Err(e) => {
-                if !received_any_output {
-                    return Ok(None);
-                }
                 return Err(e).context("read from session server");
             }
         }
     }
 }
 
-/// Build the base mounts for a session server from workspace root and target dir.
+/// Build the base mounts for a session server from workspace root (both canonical and optional
+/// logical symlink alias) and target dir, matching `paths::plan_mounts` semantics.
 pub fn build_session_mounts(
-    workspace_root: &Path,
-    target_dir: &Path,
+    workspace_canon: &Path,
+    workspace_logical: Option<&Path>,
+    target_dir_canon: &Path,
     target_triple: &str,
-    workspace_mode: crate::cli::MountMode,
+    workspace_mode: MountMode,
     extra_mounts: &[MountSpec],
     mirror_host_paths: bool,
 ) -> Vec<MountSpec> {
     let mut mounts = Vec::new();
+    let preferred_ws = workspace_logical.unwrap_or(workspace_canon);
     let ws_guest = if mirror_host_paths {
-        safe_mirror_guest_path(workspace_root).unwrap_or_else(|| "/workspace".to_string())
+        safe_mirror_guest_path(preferred_ws).unwrap_or_else(|| "/workspace".to_string())
     } else {
         "/workspace".to_string()
     };
     mounts.push(MountSpec {
-        host_path: workspace_root.to_path_buf(),
+        host_path: workspace_canon.to_path_buf(),
         guest_path: ws_guest,
-        read_only: workspace_mode == crate::cli::MountMode::Ro,
-        copy_on_write: workspace_mode == crate::cli::MountMode::Cow,
+        read_only: workspace_mode == MountMode::Ro,
+        copy_on_write: workspace_mode == MountMode::Cow,
     });
 
-    if !target_dir.starts_with(workspace_root) && target_dir.is_dir() {
-        // Pre-create `<target_dir>/<triple>/tmp` BEFORE mounting `<target_dir>` read-only so
-        // the mountpoint directory exists on the host and can be overlaid writable in the guest.
-        let tmp_dir = target_dir.join(target_triple).join("tmp");
-        let _ = std::fs::create_dir_all(&tmp_dir);
-
-        let tgt_guest = if mirror_host_paths {
-            safe_mirror_guest_path(target_dir).unwrap_or_else(|| "/run/cargo-unkernel/bin".into())
-        } else {
-            "/run/cargo-unkernel/bin".into()
-        };
-        mounts.push(MountSpec {
-            host_path: target_dir.to_path_buf(),
-            guest_path: tgt_guest,
-            read_only: true,
-            copy_on_write: false,
-        });
+    let target_outside_ws = !target_dir_canon.starts_with(workspace_canon);
+    if target_outside_ws {
+        // Ensure fresh external `CARGO_TARGET_DIR` (and `<target>/<triple>/tmp`) exists when rw
+        // so the session VM mounts both up front before `cargo test` compiles into it.
+        let tmp_dir = target_dir_canon.join(target_triple).join("tmp");
+        if workspace_mode == MountMode::Rw {
+            let _ = std::fs::create_dir_all(&tmp_dir);
+        }
+        if target_dir_canon.is_dir() {
+            let tgt_guest = if mirror_host_paths {
+                safe_mirror_guest_path(target_dir_canon)
+                    .unwrap_or_else(|| "/run/cargo-unkernel/bin".into())
+            } else {
+                "/run/cargo-unkernel/bin".into()
+            };
+            mounts.push(MountSpec {
+                host_path: target_dir_canon.to_path_buf(),
+                guest_path: tgt_guest,
+                read_only: true,
+                copy_on_write: false,
+            });
+            if tmp_dir.is_dir() {
+                let tmp_guest = if mirror_host_paths {
+                    safe_mirror_guest_path(&tmp_dir)
+                        .unwrap_or_else(|| "/run/cargo-unkernel/tmpdir".into())
+                } else {
+                    "/run/cargo-unkernel/tmpdir".into()
+                };
+                mounts.push(MountSpec {
+                    host_path: tmp_dir,
+                    guest_path: tmp_guest,
+                    read_only: false,
+                    copy_on_write: workspace_mode != MountMode::Rw,
+                });
+            }
+        }
+    } else if workspace_mode == MountMode::Ro {
+        // In-workspace `--ro`: overlay `<target>/<triple>/tmp` as `:cow` if present so
+        // `env!("CARGO_TARGET_TMPDIR")` stays writable without mutating host files.
+        let tmp_dir = target_dir_canon.join(target_triple).join("tmp");
         if tmp_dir.is_dir() {
             let tmp_guest = if mirror_host_paths {
                 safe_mirror_guest_path(&tmp_dir)
@@ -747,7 +987,7 @@ pub fn build_session_mounts(
                 host_path: tmp_dir,
                 guest_path: tmp_guest,
                 read_only: false,
-                copy_on_write: workspace_mode != crate::cli::MountMode::Rw,
+                copy_on_write: true,
             });
         }
     }

@@ -1,10 +1,22 @@
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+fn resolve_compiled_bin() -> PathBuf {
+    // On Unix hosts, `env!("CARGO_BIN_EXE_linux-e2e")` is mirrored verbatim in the Linux guest.
+    // On Windows hosts, `env!(...)` bakes a Windows `C:\...` path, so fall back to the workspace-relative
+    // target binary path inside `/workspace`.
+    let compile_exe = env!("CARGO_BIN_EXE_linux-e2e");
+    if compile_exe.starts_with('/') && Path::new(compile_exe).is_file() {
+        return PathBuf::from(compile_exe);
+    }
+    PathBuf::from("target/aarch64-unknown-linux-musl/debug/linux-e2e")
+}
 
 #[test]
 fn integration_runs_compiled_bin_via_cargo_bin_exe() {
-    let exe = env!("CARGO_BIN_EXE_linux-e2e");
-    let out = Command::new(exe)
+    let exe = resolve_compiled_bin();
+    let out = Command::new(&exe)
         .args(["--uname", "--stderr", "hello-stderr", "--exit", "42"])
         .output()
         .expect("spawn compiled binary inside guest");
@@ -19,8 +31,8 @@ fn integration_runs_compiled_bin_via_cargo_bin_exe() {
 
 #[test]
 fn integration_pipes_stdin_to_compiled_bin() {
-    let exe = env!("CARGO_BIN_EXE_linux-e2e");
-    let mut child = Command::new(exe)
+    let exe = resolve_compiled_bin();
+    let mut child = Command::new(&exe)
         .arg("--echo-stdin")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -43,8 +55,14 @@ fn integration_pipes_stdin_to_compiled_bin() {
 
 #[test]
 fn integration_writes_to_cargo_target_tmpdir() {
-    let tmpdir = env!("CARGO_TARGET_TMPDIR");
-    let path = std::path::Path::new(tmpdir).join(format!("e2e-tmp-{}.txt", std::process::id()));
+    let compile_tmp = env!("CARGO_TARGET_TMPDIR");
+    let tmpdir = if compile_tmp.starts_with('/') {
+        PathBuf::from(compile_tmp)
+    } else {
+        // Windows host fallback (workspace mounted at `/workspace`).
+        std::env::temp_dir()
+    };
+    let path = tmpdir.join(format!("e2e-tmp-{}.txt", std::process::id()));
     std::fs::write(&path, b"target-tmpdir-ok").expect("write to CARGO_TARGET_TMPDIR");
     assert_eq!(std::fs::read(&path).unwrap(), b"target-tmpdir-ok");
     let _ = std::fs::remove_file(&path);

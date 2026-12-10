@@ -759,14 +759,19 @@ fn extract_forwarded_runner_args(
     out
 }
 
-fn load_injected_opts_from_env() -> Vec<String> {
+fn load_injected_opts_from_env() -> Result<Vec<String>, clap::Error> {
     let Ok(raw) = std::env::var(CARGO_UNKERNEL_OPTS_ENV) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     if raw.trim().is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
+    serde_json::from_str::<Vec<String>>(&raw).map_err(|e| {
+        RunOnlyCli::command().error(
+            clap::error::ErrorKind::InvalidValue,
+            format!("invalid JSON in {CARGO_UNKERNEL_OPTS_ENV}: {e}"),
+        )
+    })
 }
 
 /// Parse CLI arguments supporting both Cargo runner mode (`cargo-unkernel [OPTS] <BIN> [ARGS...]`)
@@ -779,7 +784,7 @@ where
     I: IntoIterator<Item = T>,
     T: Into<String>,
 {
-    let injected = load_injected_opts_from_env();
+    let injected = load_injected_opts_from_env()?;
     parse_from_with_injected(iter, &injected)
 }
 
@@ -803,10 +808,12 @@ where
         rest = &rest[1..];
     }
 
-    let run_spec = FlagSpec::from_command(&RunOnlyCli::command());
+    // Use WrapperOnlyCli spec so wrapper flags before a subcommand (e.g. `cargo unkernel --linker zig test`
+    // or `cargo unkernel --isolation binary test`) are recognized during pre-subcommand scanning.
+    let pre_scan_spec = FlagSpec::from_command(&WrapperOnlyCli::command());
 
-    // Locate first positional token (even if runner flags preceded a subcommand, e.g. `cargo unkernel -v warm`).
-    match find_first_positional(rest, &run_spec) {
+    // Locate first positional token (even if flags preceded a subcommand, e.g. `cargo unkernel -v warm`).
+    match find_first_positional(rest, &pre_scan_spec) {
         FirstPositional::None => {
             // If `--help` / `--version` / no args, delegate to TopCli; if runner flags were passed
             // without `<BINARY>` (e.g. `cargo-unkernel --cow`), show clear `runner` usage error.
@@ -940,6 +947,32 @@ fn parse_run_options(opt_argv: Vec<String>) -> Result<RunOptions, clap::Error> {
     Ok(parsed.opts)
 }
 
+fn strip_mount_mode_flags(tokens: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if matches!(tok, "--cow" | "--ro" | "--rw") || tok.starts_with("--mount-mode=") {
+            i += 1;
+            continue;
+        }
+        if tok == "--mount-mode" {
+            i += 2;
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn has_mount_mode_flag(tokens: &[String]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(t.as_str(), "--cow" | "--ro" | "--rw" | "--mount-mode")
+            || t.starts_with("--mount-mode=")
+    })
+}
+
 fn parse_run_slice(
     bin_name: &str,
     slice: &[String],
@@ -959,10 +992,18 @@ fn parse_run_slice(
             after_dash_dash,
         } => {
             let opt_end = if after_dash_dash { index - 1 } else { index };
-            let mut opt_argv = Vec::with_capacity(1 + injected_runner_opts.len() + opt_end);
+            let cli_opts = &slice[..opt_end];
+            // If explicit CLI specifies a mount mode, let it override any mount mode injected
+            // via `CARGO_UNKERNEL_OPTS` instead of triggering an ArgumentConflict.
+            let effective_injected = if has_mount_mode_flag(cli_opts) {
+                strip_mount_mode_flags(injected_runner_opts)
+            } else {
+                injected_runner_opts.to_vec()
+            };
+            let mut opt_argv = Vec::with_capacity(1 + effective_injected.len() + opt_end);
             opt_argv.push(bin_name.to_string());
-            opt_argv.extend_from_slice(injected_runner_opts);
-            opt_argv.extend_from_slice(&slice[..opt_end]);
+            opt_argv.extend(effective_injected);
+            opt_argv.extend_from_slice(cli_opts);
             let opts = parse_run_options(opt_argv)?;
             let binary = PathBuf::from(&slice[index]);
             let args = slice[index + 1..].to_vec();

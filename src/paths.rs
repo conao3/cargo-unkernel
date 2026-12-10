@@ -151,9 +151,15 @@ fn host_home_dir() -> Option<PathBuf> {
         .map(|p| canonicalize_best_effort(&p))
 }
 
-fn is_dangerous_auto_mount(dir: &Path) -> bool {
+pub fn is_dangerous_auto_mount(dir: &Path) -> bool {
     if dir.parent().is_none() {
         return true; // filesystem root `/` or `C:\`
+    }
+    if let Some(s) = dir.to_str() {
+        let trimmed = s.trim_end_matches('/');
+        if matches!(trimmed, "/tmp" | "/var/tmp" | "/private/tmp") {
+            return true;
+        }
     }
     if let Some(home) = host_home_dir()
         && (dir == home || home.starts_with(dir))
@@ -507,10 +513,26 @@ pub fn plan_mounts(
 
     // 3. Ensure binary is reachable; reuse existing mount if binary is inside workspace/CWD,
     // otherwise mount the external target/binary root read-only.
+    let mut external_bin_root: Option<PathBuf> = None;
     let guest_binary = if let Some(existing) = translate_in(&mappings, &binary_canon) {
         existing
     } else {
-        let bin_root = infer_external_bin_mount_root(&binary_canon, hints.target_dir.as_deref());
+        let mut bin_root =
+            infer_external_bin_mount_root(&binary_canon, hints.target_dir.as_deref());
+        // If the inferred root (e.g. via `deps`/`examples` climb) widened to `$HOME`, `/`, or `/tmp`,
+        // fall back to the binary's immediate parent and still refuse if that itself is dangerous.
+        if is_dangerous_auto_mount(&bin_root)
+            && let Some(parent) = binary_canon.parent()
+        {
+            bin_root = parent.to_path_buf();
+        }
+        if is_dangerous_auto_mount(&bin_root) {
+            bail!(
+                "refusing to auto-mount {} to execute {}; move the binary into a subdirectory or pass explicit --mount",
+                bin_root.display(),
+                binary_canon.display()
+            );
+        }
         let rel_bin = binary_canon.strip_prefix(&bin_root).with_context(|| {
             format!(
                 "binary {} not under {}",
@@ -532,28 +554,41 @@ pub fn plan_mounts(
             bin_guest_dir.clone(),
             MountMode::Ro,
         ));
-        mappings.push((bin_root, bin_guest_dir.clone()));
+        mappings.push((bin_root.clone(), bin_guest_dir.clone()));
         if let Some(ref alias) = logical_bin_root {
             mappings.push((alias.clone(), bin_guest_dir.clone()));
         }
+        external_bin_root = Some(bin_root);
         join_guest_path(&bin_guest_dir, rel_bin)
     };
 
     // 4. Ensure `CARGO_TARGET_TMPDIR` (and `<external_target_dir>/<triple>/tmp` or `<target_dir>/tmp`
     // for compile-time `env!("CARGO_TARGET_TMPDIR")`) is writable if unmounted or under a read-only mount.
-    let implicit_target_tmp = hints.target_dir.as_deref().and_then(|td| {
-        let td_canon = canonicalize_best_effort(td);
-        if let Ok(rel) = binary_canon.strip_prefix(&td_canon)
-            && let Some(Component::Normal(triple)) = rel.components().next()
-        {
-            let triple_tmp = td_canon.join(triple).join("tmp");
-            if triple_tmp.is_dir() {
-                return Some(triple_tmp);
+    let implicit_target_tmp = hints
+        .target_dir
+        .as_deref()
+        .and_then(|td| {
+            let td_canon = canonicalize_best_effort(td);
+            if let Ok(rel) = binary_canon.strip_prefix(&td_canon)
+                && let Some(Component::Normal(triple)) = rel.components().next()
+            {
+                let triple_tmp = td_canon.join(triple).join("tmp");
+                if triple_tmp.is_dir() {
+                    return Some(triple_tmp);
+                }
             }
-        }
-        let direct_tmp = td_canon.join("tmp");
-        direct_tmp.is_dir().then_some(direct_tmp)
-    });
+            let direct_tmp = td_canon.join("tmp");
+            direct_tmp.is_dir().then_some(direct_tmp)
+        })
+        .or_else(|| {
+            // Fallback when `build.target-dir` was set in `.cargo/config.toml` without `CARGO_TARGET_DIR`:
+            // `external_bin_root` is `<target>/<triple>/<profile>`, so sibling `<target>/<triple>/tmp` is `parent/tmp`.
+            external_bin_root
+                .as_deref()
+                .and_then(|r| r.parent())
+                .map(|triple_dir| triple_dir.join("tmp"))
+                .filter(|p| p.is_dir())
+        });
     let tmpdir_candidate = hints
         .target_tmpdir
         .as_ref()
@@ -569,7 +604,7 @@ pub fn plan_mounts(
             Some(existing) => existing.read_only,
         };
         if needs_writable_mount && !is_dangerous_auto_mount(&tmpdir_canon) {
-            if !tmpdir_canon.exists() {
+            if workspace_mode == MountMode::Rw && !tmpdir_canon.exists() {
                 let _ = std::fs::create_dir_all(&tmpdir_canon);
             }
             if tmpdir_canon.is_dir() {

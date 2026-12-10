@@ -165,21 +165,63 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
     })?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(dir).with_context(|| {
+            format!("failed to stat snapshot cache directory {}", dir.display())
+        })?;
+        if !meta.file_type().is_dir() {
+            anyhow::bail!(
+                "snapshot cache directory {} is not a real directory",
+                dir.display()
+            );
+        }
+        let my_uid = current_unix_uid();
+        if meta.uid() != my_uid {
+            anyhow::bail!(
+                "snapshot cache directory {} is owned by uid {} (expected {})",
+                dir.display(),
+                meta.uid(),
+                my_uid
+            );
+        }
+        if (meta.mode() & 0o077) != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).with_context(|| {
+                format!(
+                    "failed to restrict permissions on snapshot cache directory {}",
+                    dir.display()
+                )
+            })?;
+        }
     }
     Ok(())
 }
 
-/// Verify that an existing `.ukram` snapshot on Unix is owned by the current user
-/// and not group/world writable before loading it as kernel RAM.
+/// Verify that an existing `.ukram` snapshot on Unix is a regular file (not a symlink)
+/// inside a trusted directory owned by the current user and not group/world writable.
 fn verify_snapshot_ownership(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let meta = fs::metadata(path)
-            .with_context(|| format!("failed to stat snapshot {}", path.display()))?;
         let my_uid = current_unix_uid();
+        if let Some(parent) = path.parent() {
+            let pmeta = fs::symlink_metadata(parent).with_context(|| {
+                format!("failed to stat snapshot parent dir {}", parent.display())
+            })?;
+            if !pmeta.file_type().is_dir() || pmeta.uid() != my_uid || (pmeta.mode() & 0o022) != 0 {
+                anyhow::bail!(
+                    "refusing to load RAM snapshot from untrusted directory {}",
+                    parent.display()
+                );
+            }
+        }
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("failed to stat snapshot {}", path.display()))?;
+        if !meta.file_type().is_file() {
+            anyhow::bail!(
+                "refusing to load non-regular RAM snapshot {}",
+                path.display()
+            );
+        }
         if meta.uid() != my_uid {
             anyhow::bail!(
                 "refusing to load RAM snapshot {} owned by uid {} (expected {})",
@@ -366,18 +408,13 @@ pub fn load_or_create_base_snapshot(
     vm.shutdown();
     let snap = snap_res?;
 
-    if let Err(err) = save_snapshot_atomic(&snap, &snap_path)
-        && opts.verbose
-    {
-        eprintln!("[cargo-unkernel] warning: could not save snapshot cache ({err:#})");
-    }
+    save_snapshot_atomic(&snap, &snap_path)?;
+    verify_snapshot_ownership(&snap_path)?;
 
-    // Reload with caller's full config (or rebind mounts/net/sandbox via load_with_config).
-    let loaded = if snap_path.is_file() {
-        RamSnapshot::load_with_config(&snap_path, cfg).unwrap_or(snap)
-    } else {
-        snap
-    };
+    // Rebind caller's full VmConfig (mounts, memory, cpus, etc.) via load_with_config.
+    let loaded = RamSnapshot::load_with_config(&snap_path, cfg).map_err(|e| {
+        anyhow!("failed to reload freshly saved RAM snapshot with session config: {e:#}")
+    })?;
     Ok((loaded, snap_path, false))
 }
 
@@ -400,14 +437,26 @@ fn try_restore_existing(
     let snap = match RamSnapshot::load_with_config(snap_path, cfg) {
         Ok(s) => s,
         Err(e) => {
-            // Only remove corrupt/incompatible snapshot files when deserialization itself fails.
+            let msg = format!("{e:#}");
+            let is_format_or_version_err = msg.contains("magic")
+                || msg.contains("header")
+                || msg.contains("truncated")
+                || msg.contains("kernel version")
+                || msg.contains("unexpected data")
+                || msg.contains("invalid CPU count");
             if opts.verbose {
                 eprintln!(
-                    "[cargo-unkernel] cached snapshot invalid ({e:#}); regenerating {}",
-                    snap_path.display()
+                    "[cargo-unkernel] cached snapshot load failed ({msg}); {}",
+                    if is_format_or_version_err {
+                        "regenerating"
+                    } else {
+                        "skipping"
+                    }
                 );
             }
-            let _ = fs::remove_file(snap_path);
+            if is_format_or_version_err {
+                let _ = fs::remove_file(snap_path);
+            }
             return Ok(None);
         }
     };
@@ -669,7 +718,8 @@ pub fn list_snapshots(cache_dir: Option<&Path>) -> Result<Vec<CachedSnapshotInfo
     Ok(out)
 }
 
-/// Delete all cached `.ukram` snapshots, leftover `.ukram.tmp.*` files, and `.ukram.lock` files.
+/// Delete all cached `.ukram` snapshots and leftover `.ukram.tmp.*` files
+/// (leaves `.ukram.lock` files intact so concurrent single-flight locks are not broken).
 pub fn clean_snapshots(cache_dir: Option<&Path>) -> Result<(usize, u64)> {
     let dir = snapshot_cache_dir(cache_dir);
     if !dir.exists() {
@@ -683,9 +733,7 @@ pub fn clean_snapshots(cache_dir: Option<&Path>) -> Result<(usize, u64)> {
         let entry = entry?;
         let path = entry.path();
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let is_managed = name.ends_with(".ukram")
-            || name.contains(".ukram.tmp.")
-            || name.ends_with(".ukram.lock");
+        let is_managed = name.ends_with(".ukram") || name.contains(".ukram.tmp.");
         if is_managed
             && let Ok(meta) = entry.metadata()
             && meta.is_file()
@@ -731,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn clean_snapshots_also_removes_leaked_tmp_and_lock_files() {
+    fn clean_snapshots_removes_ukram_and_tmp_but_preserves_lock_and_other_files() {
         let dir = tempfile::tempdir().unwrap();
         let snap_dir = snapshot_cache_dir(Some(dir.path()));
         fs::create_dir_all(&snap_dir).unwrap();
@@ -744,7 +792,7 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(bytes, 9);
         assert!(snap_dir.join("keep.txt").is_file());
+        assert!(snap_dir.join("test.ukram.lock").is_file());
         assert!(!snap_dir.join("test.ukram.tmp.123.456").exists());
-        assert!(!snap_dir.join("test.ukram.lock").exists());
     }
 }
