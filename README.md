@@ -77,7 +77,7 @@ cargo unkernel doctor
 - **Trust boundary:** Default workspace mode is `:rw` (matching native `cargo test`), which exposes workspace files (including `.git` and `.cargo/config.toml`) read-write. Use `--cow` or `--ro` (plus `--sandbox` on Linux) for untrusted code.
 - **Background processes:** Guest background processes left running after the main test binary exits are terminated immediately on VM exit.
 - **No PTY by default:** Stdio is bridged via raw pipes (so `libtest` defaults to monochrome output unless `--color always` or `CLICOLOR_FORCE=1` is passed).
-- **Windows path mirroring:** Windows drive paths (`C:\...`) cannot be mirrored verbatim into Linux and map to `/workspace`; runtime `std::env::var("CARGO_MANIFEST_DIR")` is rewritten, while compile-time `env!("CARGO_MANIFEST_DIR")` macros bake Windows paths.
+- **Windows path mirroring & permissions:** Windows drive paths (`C:\...`) cannot be mirrored verbatim into Linux and map to `/workspace`; runtime `std::env::var("CARGO_MANIFEST_DIR")` is rewritten, while compile-time `env!("CARGO_MANIFEST_DIR")` macros bake Windows paths. Because 9P host files on Windows lack Unix `+x` bits, `cargo-unkernel` automatically stages the executed binary and runtime `CARGO_BIN_EXE_*` / `NEXTEST_BIN_EXE_*` binaries into guest tmpfs (`/tmp`) with `0755` permissions (prefer `std::env::var("CARGO_BIN_EXE_...")` over `env!(...)` in integration tests targeting Windows hosts).
 - **Guest `/tmp` & vCPUs:** Guest `/tmp` is RAM-backed `tmpfs` (~half of `--mem`), and `--cpus` defaults to `1` (pass `--cpus 4` for parallel `libtest` execution).
 
 ## Licensing

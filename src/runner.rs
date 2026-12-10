@@ -332,6 +332,105 @@ pub fn run_exec(opts: &RunOptions, program: &str, args: &[String]) -> Result<i32
     )
 }
 
+/// POSIX `/bin/sh` trampoline used on non-Unix hosts (Windows) where `unkernel-rs`'s 9P server
+/// synthesizes `0o644` (non-executable) permissions for host files. Copies the target binary
+/// (and any `CARGO_BIN_EXE_*` / `NEXTEST_BIN_EXE_*` binaries) into a per-invocation guest tmpfs
+/// directory with `0755`, runs the binary with verbatim arguments, and cleans up tmpfs on exit.
+#[cfg(any(not(unix), test))]
+const NON_UNIX_STAGE_SCRIPT: &str = r#"_d="$1"; _src="$2"; _dst="$3"; _n="$4"; shift 4
+mkdir -p "$_d" || exit 125
+cp -- "$_src" "$_dst" && chmod 0755 "$_dst" || { rm -rf "$_d"; exit 125; }
+while [ "$_n" -gt 0 ]; do
+  _bs="$1"; _bd="$2"; shift 2
+  if [ -f "$_bs" ]; then
+    cp -- "$_bs" "$_bd" && chmod 0755 "$_bd" || { rm -rf "$_d"; exit 125; }
+  fi
+  _n=$((_n - 1))
+done
+"$_dst" "$@"
+_rc=$?
+rm -rf "$_d"
+exit "$_rc""#;
+
+#[cfg(any(not(unix), test))]
+fn safe_stage_filename(guest_path: &str, fallback: &str) -> String {
+    let raw = guest_path.rsplit('/').next().unwrap_or(fallback);
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn is_stageable_bin_env(key: &str) -> bool {
+    key.starts_with("CARGO_BIN_EXE_") || key.starts_with("NEXTEST_BIN_EXE_")
+}
+
+/// Build the guest tmpfs staging command for non-Unix hosts (Windows) and rewrite
+/// `CARGO_BIN_EXE_*` / `NEXTEST_BIN_EXE_*` env entries to point at their staged `+x` copies.
+#[cfg(any(not(unix), test))]
+fn stage_non_unix_exec_with_dir(
+    stage_dir: &str,
+    guest_binary: &str,
+    args: &[String],
+    guest_env: &mut [(String, String)],
+) -> (String, Vec<String>) {
+    let main_dst = format!("{stage_dir}/{}", safe_stage_filename(guest_binary, "bin"));
+    let mut extra_bins: Vec<(String, String)> = Vec::new();
+
+    for (k, v) in guest_env.iter_mut() {
+        if is_stageable_bin_env(k) && v.starts_with('/') {
+            let idx = extra_bins.len();
+            let dst = format!("{stage_dir}/bin_{idx}_{}", safe_stage_filename(v, "exe"));
+            extra_bins.push((v.clone(), dst.clone()));
+            *v = dst;
+        }
+    }
+
+    let mut sh_args = Vec::with_capacity(7 + extra_bins.len() * 2 + args.len());
+    sh_args.push("-c".to_string());
+    sh_args.push(NON_UNIX_STAGE_SCRIPT.to_string());
+    sh_args.push("cargo-unkernel-stage".to_string());
+    sh_args.push(stage_dir.to_string());
+    sh_args.push(guest_binary.to_string());
+    sh_args.push(main_dst);
+    sh_args.push(extra_bins.len().to_string());
+    for (src, dst) in extra_bins {
+        sh_args.push(src);
+        sh_args.push(dst);
+    }
+    sh_args.extend(args.iter().cloned());
+
+    ("/bin/sh".to_string(), sh_args)
+}
+
+#[cfg(not(unix))]
+fn stage_non_unix_exec(
+    guest_binary: &str,
+    args: &[String],
+    guest_env: &mut [(String, String)],
+) -> (String, Vec<String>) {
+    let mut rand_bytes = [0u8; 4];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand_bytes);
+    let stage_dir = format!(
+        "/tmp/.cu-exec-{}-{:08x}",
+        std::process::id(),
+        u32::from_ne_bytes(rand_bytes)
+    );
+    stage_non_unix_exec_with_dir(&stage_dir, guest_binary, args, guest_env)
+}
+
 fn execute_in_vm(
     opts: &RunOptions,
     resolved_distro: Option<String>,
@@ -346,9 +445,28 @@ fn execute_in_vm(
         pass_all: opts.pass_all_env,
     };
     let host_env = collect_host_env_lossless(opts.vm.verbose);
-    let guest_env = build_guest_env(host_env, &mount_plan, &env_policy)?;
+    #[allow(unused_mut)]
+    let mut guest_env = build_guest_env(host_env, &mount_plan, &env_policy)?;
 
-    let program = program_override.unwrap_or(&mount_plan.guest_binary);
+    #[cfg(not(unix))]
+    let (staged_prog, staged_args);
+    let (program, exec_args): (&str, &[String]) = match program_override {
+        Some(prog) => (prog, args),
+        None => {
+            #[cfg(not(unix))]
+            {
+                let (p, a) = stage_non_unix_exec(&mount_plan.guest_binary, args, &mut guest_env);
+                staged_prog = p;
+                staged_args = a;
+                (&staged_prog, &staged_args)
+            }
+            #[cfg(unix)]
+            {
+                (&mount_plan.guest_binary, args)
+            }
+        }
+    };
+
     let guest_cwd = opts
         .cwd
         .clone()
@@ -378,7 +496,7 @@ fn execute_in_vm(
             bundle_file: opts.vm.bundle.as_deref(),
             mount_plan: &mount_plan,
             program,
-            args,
+            args: exec_args,
             cwd: &guest_cwd,
             user: opts.user.as_deref(),
             env: &guest_env,
@@ -400,7 +518,7 @@ fn execute_in_vm(
     let (vm, origin) = boot_or_restore(vm_cfg, snap_opts)?;
     let guard = FastShutdownGuard::new(vm);
 
-    let mut exec_opts = ExecOptions::new(program, args.iter().map(String::as_str));
+    let mut exec_opts = ExecOptions::new(program, exec_args.iter().map(String::as_str));
     exec_opts.cwd = Some(guest_cwd);
     exec_opts.user = opts.user.clone();
     exec_opts.env = guest_env;
@@ -548,5 +666,58 @@ pub fn run_cache(action: &CacheAction) -> Result<i32> {
             );
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_unix_staging_rewrites_cargo_and_nextest_bin_exe_and_preserves_args() {
+        let mut env = vec![
+            (
+                "CARGO_BIN_EXE_linux-e2e".to_string(),
+                "/workspace/target/aarch64-unknown-linux-musl/debug/linux-e2e".to_string(),
+            ),
+            (
+                "NEXTEST_BIN_EXE_helper".to_string(),
+                "/workspace/target/aarch64-unknown-linux-musl/debug/helper".to_string(),
+            ),
+            ("CARGO_PKG_NAME".to_string(), "linux-e2e".to_string()),
+        ];
+        let user_args = vec!["--nocapture".to_string(), "test name".to_string()];
+        let (prog, sh_args) = stage_non_unix_exec_with_dir(
+            "/tmp/.cu-exec-42-deadbeef",
+            "/workspace/target/aarch64-unknown-linux-musl/debug/deps/integration-abc",
+            &user_args,
+            &mut env,
+        );
+
+        assert_eq!(prog, "/bin/sh");
+        assert_eq!(sh_args[0], "-c");
+        assert_eq!(sh_args[2], "cargo-unkernel-stage");
+        assert_eq!(sh_args[3], "/tmp/.cu-exec-42-deadbeef");
+        assert_eq!(
+            sh_args[4],
+            "/workspace/target/aarch64-unknown-linux-musl/debug/deps/integration-abc"
+        );
+        assert_eq!(sh_args[5], "/tmp/.cu-exec-42-deadbeef/integration-abc");
+        assert_eq!(sh_args[6], "2");
+        assert_eq!(
+            sh_args[7],
+            "/workspace/target/aarch64-unknown-linux-musl/debug/linux-e2e"
+        );
+        assert_eq!(sh_args[8], "/tmp/.cu-exec-42-deadbeef/bin_0_linux-e2e");
+        assert_eq!(
+            sh_args[9],
+            "/workspace/target/aarch64-unknown-linux-musl/debug/helper"
+        );
+        assert_eq!(sh_args[10], "/tmp/.cu-exec-42-deadbeef/bin_1_helper");
+        assert_eq!(&sh_args[11..], &["--nocapture", "test name"]);
+
+        assert_eq!(env[0].1, "/tmp/.cu-exec-42-deadbeef/bin_0_linux-e2e");
+        assert_eq!(env[1].1, "/tmp/.cu-exec-42-deadbeef/bin_1_helper");
+        assert_eq!(env[2].1, "linux-e2e");
     }
 }

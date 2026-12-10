@@ -3,9 +3,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn resolve_compiled_bin() -> PathBuf {
-    // On Unix hosts, `env!("CARGO_BIN_EXE_linux-e2e")` is mirrored verbatim in the Linux guest.
-    // On Windows hosts, `env!(...)` bakes a Windows `C:\...` path, so fall back to the workspace-relative
-    // target binary path inside `/workspace`.
+    // Prefer runtime `CARGO_BIN_EXE_*` (rewritten to guest paths on all OSes, and staged to
+    // executable guest tmpfs on Windows hosts where 9P files have 0644 permissions).
+    if let Ok(runtime_exe) = std::env::var("CARGO_BIN_EXE_linux-e2e")
+        && runtime_exe.starts_with('/')
+        && Path::new(&runtime_exe).is_file()
+    {
+        return PathBuf::from(runtime_exe);
+    }
+    // On Unix hosts, `env!("CARGO_BIN_EXE_linux-e2e")` is also mirrored verbatim in the Linux guest.
     let compile_exe = env!("CARGO_BIN_EXE_linux-e2e");
     if compile_exe.starts_with('/') && Path::new(compile_exe).is_file() {
         return PathBuf::from(compile_exe);
