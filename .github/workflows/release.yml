@@ -33,10 +33,11 @@ jobs:
             pkg_fmt: zip
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - uses: actions/checkout@v4.4.0
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - name: Add the Rust target
+        run: rustup target add ${{ matrix.target }}
       - name: Build release binary
         run: cargo build --locked --release --target ${{ matrix.target }} --bin cargo-unkernel
       - name: Package archive (tgz)
@@ -63,7 +64,7 @@ jobs:
           Compress-Archive -Path "target/${{ matrix.target }}/release/cargo-unkernel${{ matrix.ext }}" -DestinationPath $archive -Force
           $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
           "$hash  $(Split-Path -Leaf $archive)" | Out-File -Encoding ascii "$archive.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4.6.2
         with:
           name: release-${{ matrix.target }}
           path: dist/*
@@ -75,7 +76,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4.3.0
         with:
           path: artifacts
           merge-multiple: true

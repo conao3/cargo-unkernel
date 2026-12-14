@@ -17,11 +17,11 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-          targets: aarch64-unknown-linux-musl
+      - uses: actions/checkout@v4.4.0
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
+      - name: Add the Rust target
+        run: rustup target add aarch64-unknown-linux-musl
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
