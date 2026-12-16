@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use unkernel_rs::{ExecOptions, MountSpec, RamSnapshot, Vm, VmConfig, default_cache_dir};
+use unkernel_rs::{
+    ExecOptions, MountSpec, RamSnapshot, RestoreOptions, Vm, VmConfig, default_cache_dir,
+};
 
 use crate::cli::{MountMode, SessionIsolation};
 use crate::kwtty_client::{StdinEvent, run_exec_streaming};
@@ -378,7 +380,7 @@ impl SessionServerHandle {
 
         let initial_shared = if isolation == SessionIsolation::Session {
             let vm = base_snapshot
-                .restore(None, None)
+                .restore_with_options(RestoreOptions::default())
                 .map_err(|e| anyhow!("failed to restore session VM: {e:#}"))?;
             Some(Arc::new(SharedVm::from_vm(vm, &initial_mounts)))
         } else {
@@ -579,7 +581,10 @@ fn handle_connection(mut stream: transport::Stream, state: &SessionState) {
             let shared = {
                 let mut guard = state.shared_vm.lock().unwrap();
                 if guard.is_none() {
-                    match state.base_snapshot.restore(None, None) {
+                    match state
+                        .base_snapshot
+                        .restore_with_options(RestoreOptions::default())
+                    {
                         Ok(vm) => {
                             *guard = Some(Arc::new(SharedVm::from_vm(vm, &state.initial_mounts)));
                         }
@@ -607,7 +612,10 @@ fn handle_connection(mut stream: transport::Stream, state: &SessionState) {
             PreparedVm::Shared(Arc::clone(&shared.vm))
         }
         SessionIsolation::Binary => {
-            let vm = match state.base_snapshot.restore(None, None) {
+            let vm = match state
+                .base_snapshot
+                .restore_with_options(RestoreOptions::default())
+            {
                 Ok(v) => Arc::new(v),
                 Err(e) => {
                     let _ = write_frame(

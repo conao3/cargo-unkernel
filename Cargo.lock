@@ -1614,9 +1614,9 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unkernel-rs"
-version = "0.11.3"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd21e69a0134bad6f8ac2674f0fd999e50769a489b08b1dfa089df1fb6ce1223"
+checksum = "4b8ff2b3e84a4e64701d0613cbfaaa3054b401bd2dbcfe92d8a2beac692b7254"
 dependencies = [
  "cap-fs-ext",
  "cap-tempfile",

@@ -4,10 +4,10 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
-use unkernel_rs::{RamSnapshot, Vm, VmConfig, default_cache_dir};
+use unkernel_rs::{RamSnapshot, RestoreOptions, Vm, VmConfig, default_cache_dir};
 
-/// Bump whenever snapshot filename/layout semantics or pinned `unkernel-rs` ABI changes.
-const SNAPSHOT_SCHEMA_VERSION: &str = "v2-uk0.11.3";
+/// Bump whenever snapshot filename/layout semantics or the `unkernel-rs` snapshot ABI changes.
+const SNAPSHOT_SCHEMA_VERSION: &str = "v2-uk0.12.0";
 
 /// Options controlling `.ukram` live-RAM warm boot snapshot caching.
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +71,7 @@ pub fn can_use_snapshot(cfg: &VmConfig, enabled: bool) -> Result<(), &'static st
     if cfg.net.enabled
         || cfg.net.deny_all_egress
         || cfg.net.sinkhole
+        || cfg.net_device.is_some()
         || !cfg.net.allow_hosts.is_empty()
         || !cfg.net.port_forwards.is_empty()
     {
@@ -338,6 +339,7 @@ pub fn make_clean_base_config(cfg: &VmConfig) -> VmConfig {
         workspace_snapshots: Vec::new(),
         net: Default::default(),
         switch: None,
+        net_device: None,
         monitor: Default::default(),
         vm_timeout: None,
         time_warp: false,
@@ -465,12 +467,14 @@ fn try_restore_existing(
     let t_restore = Instant::now();
     // Never delete the shared snapshot if `restore` fails (e.g. due to `--timeout-ms`
     // or a bad mount path): propagate the error directly.
-    let vm = snap.restore(None, None).map_err(|e| {
-        anyhow!(
-            "failed to restore VM from cached snapshot {}: {e:#}",
-            snap_path.display()
-        )
-    })?;
+    let vm = snap
+        .restore_with_options(RestoreOptions::default())
+        .map_err(|e| {
+            anyhow!(
+                "failed to restore VM from cached snapshot {}: {e:#}",
+                snap_path.display()
+            )
+        })?;
     let total_restore_ms = t_restore.elapsed().as_millis() as u64;
     let timings = vm.timings();
     let residual_ms = total_restore_ms
@@ -573,7 +577,7 @@ pub fn boot_or_restore(cfg: VmConfig, opts: SnapshotOptions) -> Result<(Vm, Boot
         let loaded = RamSnapshot::load_with_config(&snap_path, &cfg)
             .map_err(|e| anyhow!("failed to reload freshly saved RAM snapshot: {e:#}"))?;
         let vm = loaded
-            .restore(None, None)
+            .restore_with_options(RestoreOptions::default())
             .map_err(|e| anyhow!("failed to restore freshly saved RAM snapshot: {e:#}"))?;
         let mount_ms = t_restore.elapsed().as_millis() as u64;
         return Ok((
@@ -775,6 +779,17 @@ mod tests {
         let mut cfg = VmConfig::default();
         assert!(can_use_snapshot(&cfg, true).is_ok());
         cfg.net.enabled = true;
+        assert!(can_use_snapshot(&cfg, true).is_err());
+    }
+
+    #[test]
+    fn snapshot_disabled_with_custom_network_device() {
+        let cfg = VmConfig {
+            net_device: Some(unkernel_rs::NetDeviceFactory::new(|_| {
+                unreachable!("snapshot eligibility must not start a network device")
+            })),
+            ..VmConfig::default()
+        };
         assert!(can_use_snapshot(&cfg, true).is_err());
     }
 
