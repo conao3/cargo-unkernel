@@ -119,9 +119,10 @@ fn is_pass_all_blocked(key: &str) -> bool {
     PASS_ALL_BLOCKLIST_EXACT
         .iter()
         .any(|b| key.eq_ignore_ascii_case(b))
-        || PASS_ALL_BLOCKLIST_PREFIXES
-            .iter()
-            .any(|p| key.len() >= p.len() && key[..p.len()].eq_ignore_ascii_case(p))
+        || PASS_ALL_BLOCKLIST_PREFIXES.iter().any(|p| {
+            key.get(..p.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(p))
+        })
 }
 
 /// Translate `LD_LIBRARY_PATH` by splitting host path entries, keeping only those that
@@ -332,5 +333,6 @@ mod tests {
         assert!(is_pass_all_blocked("XDG_RUNTIME_DIR"));
         assert!(is_pass_all_blocked("xdg_config_home"));
         assert!(!is_pass_all_blocked("MY_CUSTOM_VAR"));
+        assert!(!is_pass_all_blocked("APP設定"));
     }
 }

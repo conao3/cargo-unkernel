@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 use anyhow::{Context, Result, anyhow, bail};
 use unkernel_rs::{MountSpec, VmConfig, default_cache_dir};
@@ -141,18 +141,24 @@ fn extract_cargo_flag_value(cargo_args: &[String], flag: &str) -> Option<String>
     None
 }
 
+fn has_cargo_option(args: &[String], flag: &str) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == flag)
+}
+
 fn read_cargo_metadata(cargo_args: &[String], offline: bool) -> Option<CargoMetadataInfo> {
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version", "1"]);
     if let Some(manifest) = extract_cargo_flag_value(cargo_args, "--manifest-path") {
         cmd.args(["--manifest-path", &manifest]);
     }
-    if offline || cargo_args.iter().any(|a| a == "--offline") {
+    if offline || has_cargo_option(cargo_args, "--offline") {
         cmd.arg("--offline");
     }
-    if cargo_args.iter().any(|a| a == "--frozen") {
+    if has_cargo_option(cargo_args, "--frozen") {
         cmd.arg("--frozen");
-    } else if cargo_args.iter().any(|a| a == "--locked") {
+    } else if has_cargo_option(cargo_args, "--locked") {
         cmd.arg("--locked");
     }
     let out = cmd.output().ok()?;
@@ -227,26 +233,6 @@ fn user_configured_linker(target: &str, start_dir: &Path) -> bool {
         }
     }
     false
-}
-
-fn extract_explicit_target_from_cargo_args(cargo_args: &[String]) -> Option<String> {
-    let mut i = 0;
-    while i < cargo_args.len() {
-        let tok = cargo_args[i].as_str();
-        if tok == "--" {
-            break;
-        }
-        if let Some(val) = tok.strip_prefix("--target=") {
-            return Some(val.to_string());
-        }
-        if tok == "--target"
-            && let Some(val) = cargo_args.get(i + 1)
-        {
-            return Some(val.clone());
-        }
-        i += 1;
-    }
-    None
 }
 
 fn ensure_zig_cc_shim(cache_dir: &Path, zig_target: &str) -> Result<PathBuf> {
@@ -530,6 +516,43 @@ fn toml_escape_string(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
 }
 
+fn cargo_command(kind: CargoWrapKind, cargo_args: &[String]) -> (Command, &[String], bool) {
+    let mut cmd = Command::new("cargo");
+    cmd.arg(kind.as_str());
+    if kind == CargoWrapKind::Nextest {
+        const NEXTEST_SUBCOMMANDS: &[&str] =
+            &["run", "list", "archive", "show-config", "self", "debug"];
+        if let Some(first) = cargo_args.first()
+            && NEXTEST_SUBCOMMANDS.contains(&first.as_str())
+        {
+            cmd.arg(first);
+            return (
+                cmd,
+                &cargo_args[1..],
+                matches!(first.as_str(), "run" | "list" | "archive"),
+            );
+        }
+        cmd.arg("run");
+    }
+    (cmd, cargo_args, true)
+}
+
+fn wrapper_exit_code(status: ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    status.code().unwrap_or(1)
+}
+
+fn is_build_only(kind: CargoWrapKind, cargo_args: &[String]) -> bool {
+    matches!(kind, CargoWrapKind::Test | CargoWrapKind::Bench)
+        && has_cargo_option(cargo_args, "--no-run")
+}
+
 /// Execute `cargo unkernel test | run | build | bench | nextest`.
 pub fn run_cargo_wrapper(
     kind: CargoWrapKind,
@@ -537,8 +560,20 @@ pub fn run_cargo_wrapper(
     forwarded_runner_args: &[String],
     cargo_args: &[String],
 ) -> Result<i32> {
+    let (mut cmd, remaining_cargo_args, inject_build_flags) = cargo_command(kind, cargo_args);
+    // Forward Cargo help without checking cross-compilation tools or warming a guest.
+    if has_cargo_option(remaining_cargo_args, "--help")
+        || has_cargo_option(remaining_cargo_args, "-h")
+    {
+        return Ok(wrapper_exit_code(
+            cmd.args(remaining_cargo_args)
+                .status()
+                .context("failed to launch Cargo for help")?,
+        ));
+    }
+
     let cwd = std::env::current_dir().context("failed to read current working directory")?;
-    let explicit_target = extract_explicit_target_from_cargo_args(cargo_args);
+    let explicit_target = extract_cargo_flag_value(cargo_args, "--target");
     let target = explicit_target
         .clone()
         .or_else(|| opts.target.clone())
@@ -596,7 +631,8 @@ pub fn run_cargo_wrapper(
     let session_eligible = matches!(
         kind,
         CargoWrapKind::Test | CargoWrapKind::Bench | CargoWrapKind::Nextest
-    ) && !opts.no_session
+    ) && !is_build_only(kind, cargo_args)
+        && !opts.no_session
         && !opts.run.vm.sandbox
         && !opts.run.vm.require_sandbox
         && !opts.run.vm.console
@@ -692,55 +728,17 @@ pub fn run_cargo_wrapper(
     let current_exe =
         std::env::current_exe().context("failed to determine cargo-unkernel executable path")?;
 
-    const NEXTEST_SUBCOMMANDS: &[&str] =
-        &["run", "list", "archive", "show-config", "self", "debug"];
-    let mut remaining_cargo_args: &[String] = cargo_args;
-    let mut nextest_accepts_build_flags = true;
-
-    let mut cmd = if linker.use_cargo_zigbuild_subcmd {
-        let mut c = Command::new("cargo-zigbuild");
-        c.arg("zigbuild");
-        c
-    } else {
-        let mut c = Command::new("cargo");
-        match kind {
-            CargoWrapKind::Test => {
-                c.arg("test");
-            }
-            CargoWrapKind::Run => {
-                c.arg("run");
-            }
-            CargoWrapKind::Build => {
-                c.arg("build");
-            }
-            CargoWrapKind::Bench => {
-                c.arg("bench");
-            }
-            CargoWrapKind::Nextest => {
-                c.arg("nextest");
-                if let Some(first) = cargo_args.first()
-                    && NEXTEST_SUBCOMMANDS.contains(&first.as_str())
-                {
-                    c.arg(first);
-                    nextest_accepts_build_flags =
-                        matches!(first.as_str(), "run" | "list" | "archive");
-                    remaining_cargo_args = &cargo_args[1..];
-                } else {
-                    c.arg("run");
-                }
-            }
-        }
-        c
-    };
-
-    let inject_build_flags = kind != CargoWrapKind::Nextest || nextest_accepts_build_flags;
+    if linker.use_cargo_zigbuild_subcmd {
+        cmd = Command::new("cargo-zigbuild");
+        cmd.arg("zigbuild");
+    }
 
     if inject_build_flags && explicit_target.is_none() {
         cmd.arg("--target");
         cmd.arg(linker.zig_target_suffix.as_deref().unwrap_or(&target));
     }
 
-    if inject_build_flags && opts.run.vm.offline && !cargo_args.iter().any(|a| a == "--offline") {
+    if inject_build_flags && opts.run.vm.offline && !has_cargo_option(cargo_args, "--offline") {
         cmd.arg("--offline");
     }
 
@@ -818,7 +816,7 @@ pub fn run_cargo_wrapper(
         sess.shutdown();
     }
 
-    Ok(status.code().unwrap_or(1))
+    Ok(wrapper_exit_code(status))
 }
 
 /// Print or write a `.cargo/config.toml` configuration snippet (`cargo unkernel init`).
@@ -961,6 +959,36 @@ pub fn run_doctor(cache_dir: Option<&Path>) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargo_options_do_not_consume_harness_flags() {
+        let args = [
+            "--manifest-path",
+            "demo/Cargo.toml",
+            "--",
+            "--offline",
+            "--no-run",
+            "--target=host",
+        ]
+        .map(str::to_string);
+        assert_eq!(
+            extract_cargo_flag_value(&args, "--manifest-path").as_deref(),
+            Some("demo/Cargo.toml")
+        );
+        assert!(extract_cargo_flag_value(&args, "--target").is_none());
+        assert!(!has_cargo_option(&args, "--offline"));
+        assert!(!is_build_only(CargoWrapKind::Test, &args));
+        assert!(is_build_only(CargoWrapKind::Test, &["--no-run".into()]));
+        assert!(is_build_only(CargoWrapKind::Bench, &["--no-run".into()]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_preserves_cargo_signal_exit_status() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(wrapper_exit_code(ExitStatus::from_raw(42 << 8)), 42);
+        assert_eq!(wrapper_exit_code(ExitStatus::from_raw(15)), 143);
+    }
 
     #[test]
     fn runner_injection_uses_env_for_standard_path() {

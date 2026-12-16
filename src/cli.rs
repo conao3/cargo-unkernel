@@ -8,6 +8,10 @@ use unkernel_rs::DEFAULT_UNKERNEL_VERSION;
 /// Env var carrying serialized runner flags from `cargo unkernel test|run|...` to `cargo-unkernel <bin>`.
 pub const CARGO_UNKERNEL_OPTS_ENV: &str = "CARGO_UNKERNEL_OPTS";
 
+const CARGO_ARGS_SEPARATOR: &str = "--cargo-args";
+const WRAPPER_AFTER_HELP: &str = "Put runner options before Cargo options; use --cargo-args \
+to explicitly start the Cargo argument list. Use -- as usual before test or program arguments.";
+
 /// Default RAM in MiB for Alpine / minimal initrd guests.
 pub const DEFAULT_MEM_MIB: u32 = 256;
 /// Default RAM in MiB when `--distro auto` selects Debian glibc rootfs.
@@ -398,6 +402,7 @@ pub struct TopCli {
 #[derive(Subcommand, Debug)]
 pub enum TopCommand {
     /// Build and run `cargo test` inside unkernel with zero `.cargo/config.toml` setup.
+    #[command(after_help = WRAPPER_AFTER_HELP)]
     Test {
         #[command(flatten)]
         opts: WrapperOptions,
@@ -408,6 +413,7 @@ pub enum TopCommand {
     },
 
     /// Build and run `cargo run` inside unkernel with zero `.cargo/config.toml` setup.
+    #[command(after_help = WRAPPER_AFTER_HELP)]
     Run {
         #[command(flatten)]
         opts: WrapperOptions,
@@ -418,6 +424,7 @@ pub enum TopCommand {
     },
 
     /// Cross-compile for `aarch64-unknown-linux-musl` (or `--glibc`) using the resolved linker.
+    #[command(after_help = WRAPPER_AFTER_HELP)]
     Build {
         #[command(flatten)]
         opts: WrapperOptions,
@@ -428,6 +435,7 @@ pub enum TopCommand {
     },
 
     /// Build and run `cargo bench` inside unkernel.
+    #[command(after_help = WRAPPER_AFTER_HELP)]
     Bench {
         #[command(flatten)]
         opts: WrapperOptions,
@@ -438,6 +446,7 @@ pub enum TopCommand {
     },
 
     /// Run `cargo nextest run` inside unkernel with the warm session server.
+    #[command(after_help = WRAPPER_AFTER_HELP)]
     Nextest {
         #[command(flatten)]
         opts: WrapperOptions,
@@ -716,10 +725,14 @@ fn find_first_positional(slice: &[String], spec: &FlagSpec) -> FirstPositional {
 
 /// Split wrapper options (belonging to `cargo-unkernel`) from trailing Cargo arguments.
 /// Stops at the first token that is NOT a known `WrapperOptions` flag (or at `--`).
+/// An explicit `--cargo-args` ends the wrapper options without becoming a Cargo argument.
 fn split_wrapper_and_cargo_args(slice: &[String], spec: &FlagSpec) -> (Vec<String>, Vec<String>) {
     let mut i = 0;
     while i < slice.len() {
         let tok = slice[i].as_str();
+        if tok == CARGO_ARGS_SEPARATOR {
+            return (slice[..i].to_vec(), slice[i + 1..].to_vec());
+        }
         if tok == "--" {
             // `--` itself belongs to Cargo (separates cargo args from test/bin args).
             break;
@@ -1192,6 +1205,52 @@ mod tests {
             }
             other => panic!("expected CargoWrap, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn explicit_cargo_args_separator_preserves_overlapping_flags_and_harness_args() {
+        let cmd = parse_from_with_injected(
+            [
+                "cargo-unkernel",
+                "unkernel",
+                "test",
+                "--mem",
+                "512",
+                "--cargo-args",
+                "--verbose",
+                "--offline",
+                "--lib",
+                "tests::example",
+                "--",
+                "--cargo-args",
+                "--exact",
+            ],
+            &[],
+        )
+        .expect("parse explicit Cargo arguments");
+        let ParsedCommand::CargoWrap {
+            opts,
+            forwarded_runner_args,
+            cargo_args,
+            ..
+        } = cmd
+        else {
+            panic!("expected CargoWrap");
+        };
+        assert_eq!(opts.run.vm.mem, Some(512));
+        assert_eq!(forwarded_runner_args, ["--mem", "512"]);
+        assert_eq!(
+            cargo_args,
+            [
+                "--verbose",
+                "--offline",
+                "--lib",
+                "tests::example",
+                "--",
+                "--cargo-args",
+                "--exact",
+            ]
+        );
     }
 
     #[test]

@@ -44,6 +44,18 @@ cargo unkernel run -- --help
 2. Starts an ephemeral in-process warm session server for the duration of the Cargo run so multi-binary test suites pay kernel/snapshot load only once (~20–30 ms per test binary instead of ~390 ms).
 3. Tears down the session VM cleanly when Cargo exits.
 
+Put runner options before Cargo options. Use `--cargo-args` when a flag should go
+to Cargo rather than to the runner, such as Cargo's own `--verbose` or `--help`:
+
+```bash
+cargo unkernel test --mem 512 --cargo-args --verbose --lib my_test -- --nocapture
+cargo unkernel test --cargo-args --help
+cargo unkernel test --no-run
+```
+
+The regular `--` still separates Cargo options from test or program arguments.
+Build-only `test --no-run` and `bench --no-run` do not start a guest session.
+
 ### Option 2: `.cargo/config.toml` Cargo runner
 
 Generate or add the runner config (`cargo unkernel init --write`):

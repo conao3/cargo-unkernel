@@ -206,6 +206,17 @@ fn abort_exec(stream: &VsockStream) {
     stream.reset();
 }
 
+fn decode_exit_code(payload: &[u8]) -> Result<i32> {
+    let [kind, status, ..] = *payload else {
+        bail!("kwtty EXIT payload is truncated");
+    };
+    Ok(if kind == 0 {
+        i32::from(status)
+    } else {
+        128 + i32::from(status)
+    })
+}
+
 /// Run a command inside `vm` via `kwtty` pipes, streaming stdout/stderr to callbacks
 /// and consuming stdin/signal/disconnect events from `stdin_rx`, with optional per-exec timeout.
 ///
@@ -293,6 +304,7 @@ where
         .ok();
 
     let mut exit_code = 0i32;
+    let mut timed_out = false;
     let mut loop_err: Option<anyhow::Error> = None;
 
     loop {
@@ -312,12 +324,12 @@ where
                 }
             }
             Ok((FRAME_EXIT, _, payload)) => {
-                if payload.len() >= 2 {
-                    exit_code = if payload[0] == 0 {
-                        payload[1] as i32
-                    } else {
-                        128 + payload[1] as i32
-                    };
+                match decode_exit_code(&payload) {
+                    Ok(code) => exit_code = code,
+                    Err(err) => {
+                        stream.reset();
+                        loop_err = Some(err);
+                    }
                 }
                 break;
             }
@@ -335,6 +347,7 @@ where
             }
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                 abort_exec(&stream);
+                timed_out = true;
                 exit_code = 124;
                 break;
             }
@@ -351,7 +364,7 @@ where
     }
 
     done_flag.store(true, Ordering::Release);
-    if loop_err.is_none() && exit_code != 124 {
+    if loop_err.is_none() && !timed_out {
         stream.close();
     }
     drop(tx_handle);
@@ -360,4 +373,22 @@ where
         return Err(err);
     }
     Ok(exit_code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_status_distinguishes_normal_exits_and_signals() {
+        assert_eq!(decode_exit_code(&[0, 0]).unwrap(), 0);
+        assert_eq!(decode_exit_code(&[0, 124]).unwrap(), 124);
+        assert_eq!(decode_exit_code(&[1, 15]).unwrap(), 143);
+    }
+
+    #[test]
+    fn incomplete_exit_status_is_not_a_success() {
+        assert!(decode_exit_code(&[]).is_err());
+        assert!(decode_exit_code(&[0]).is_err());
+    }
 }
