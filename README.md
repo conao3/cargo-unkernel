@@ -29,10 +29,12 @@ Run Linux `aarch64` Cargo binaries and tests (`aarch64-unknown-linux-musl` and `
 
 ### Option 1: Zero-config Cargo wrapper (recommended)
 
+Install from crates.io with `cargo install cargo-unkernel --locked`, or use
+`cargo binstall cargo-unkernel` for a prebuilt binary from GitHub Releases.
+
 Install the Rust target once and run `cargo unkernel test` directly, with no `.cargo/config.toml` edits required:
 
 ```bash
-cargo install --locked cargo-unkernel
 rustup target add aarch64-unknown-linux-musl
 
 cargo unkernel test
@@ -114,6 +116,20 @@ cargo unkernel doctor
 - **No PTY by default:** Stdio is bridged via raw pipes (so `libtest` defaults to monochrome output unless `--color always` or `CLICOLOR_FORCE=1` is passed).
 - **Windows path mirroring & permissions:** Windows drive paths (`C:\...`) cannot be mirrored verbatim into Linux and map to `/workspace`; runtime `std::env::var("CARGO_MANIFEST_DIR")` is rewritten, while compile-time `env!("CARGO_MANIFEST_DIR")` macros bake Windows paths. Because 9P host files on Windows lack Unix `+x` bits, `cargo-unkernel` automatically stages the executed binary and runtime `CARGO_BIN_EXE_*` / `NEXTEST_BIN_EXE_*` binaries into guest tmpfs (`/tmp`) with `0755` permissions (prefer `std::env::var("CARGO_BIN_EXE_...")` over `env!(...)` in integration tests targeting Windows hosts).
 - **Guest `/tmp` & vCPUs:** Guest `/tmp` is RAM-backed `tmpfs` (~half of `--mem`), and `--cpus` defaults to `1` (pass `--cpus 4` for parallel `libtest` execution).
+
+## Releasing
+
+After CI passes on `main`, maintainers can run the Release workflow with
+`patch`, `minor`, or `major` as the version bump.
+
+```bash
+gh workflow run release.yml --ref main -f version_bump=patch
+```
+
+The workflow verifies the package, pushes the version commit and annotated tag
+together, and publishes to crates.io using Trusted Publishing. It attaches four
+binary archives and `SHA256SUMS.txt` to the GitHub Release. If a step fails after
+the tag is pushed, re-run the failed jobs in the same workflow run.
 
 ## Licensing
 
