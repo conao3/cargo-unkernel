@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::parser::ValueSource;
 use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -81,7 +81,7 @@ pub struct VmArgs {
     )]
     pub cpus: u32,
 
-    /// Guest distro rootfs image ("auto", "alpine", "debian", or "none").
+    /// Guest distro rootfs image ("auto", "alpine", "debian", or "none"; `warm` also accepts "all").
     #[arg(long, env = "CARGO_UNKERNEL_DISTRO", default_value = "auto")]
     pub distro: String,
 
@@ -167,6 +167,16 @@ pub struct VmArgs {
 }
 
 impl VmArgs {
+    /// Resolve relative host paths against `base` (absolute paths are unchanged).
+    pub fn resolve_host_paths(&mut self, base: &Path) {
+        for path in [&mut self.distro_file, &mut self.bundle, &mut self.cache_dir]
+            .into_iter()
+            .flatten()
+        {
+            *path = base.join(&*path);
+        }
+    }
+
     /// Resolve memory ceiling for a given effective distro name.
     pub fn effective_mem(&self, resolved_distro: Option<&str>) -> u32 {
         if let Some(m) = self.mem {
@@ -390,7 +400,7 @@ impl CargoWrapKind {
     name = "cargo-unkernel",
     version,
     about = "Cargo runner & wrapper to execute aarch64 Linux binaries inside a real Linux 7.x kernel via unkernel-rs",
-    long_about = "Cargo runner & zero-config Cargo wrapper for executing aarch64 Linux binaries and tests inside a real Linux 7.x kernel via unkernel-rs — no Docker, no VM, no KVM.\n\n\
+    long_about = "Cargo runner & zero-config Cargo wrapper for executing aarch64 Linux binaries and tests inside a real Linux 7.x kernel via unkernel-rs: no Docker, no VM, no KVM.\n\n\
 Zero-config usage:\n  cargo unkernel test\n  cargo unkernel run -- --help\n\n\
 Or configure .cargo/config.toml:\n  [target.aarch64-unknown-linux-musl]\n  linker = \"rust-lld\"\n  runner = \"cargo-unkernel\""
 )]
@@ -498,7 +508,7 @@ pub enum TopCommand {
         #[arg(long)]
         write: bool,
 
-        /// Overwrite `.cargo/config.toml` if it already exists.
+        /// Replace the entire `.cargo/config.toml` if it already exists, discarding its other settings.
         #[arg(long)]
         force: bool,
 
@@ -507,7 +517,7 @@ pub enum TopCommand {
         glibc: bool,
     },
 
-    /// Check Rust target stdlibs, linkers (`rust-lld`, `cargo-zigbuild`, cross-gcc), cache, and Landlock status.
+    /// Check Rust target stdlibs, linkers (`rust-lld`, `cargo-zigbuild`, cross-gcc), `$HOME` permissions, and cache state.
     Doctor {
         /// Override the cache directory to inspect.
         #[arg(long, env = "CARGO_UNKERNEL_CACHE_DIR")]
@@ -523,7 +533,7 @@ pub enum CacheAction {
         #[arg(long, env = "CARGO_UNKERNEL_CACHE_DIR")]
         cache_dir: Option<PathBuf>,
     },
-    /// Remove cached cargo-unkernel .ukram warm boot snapshots (and leftover temp/lock files).
+    /// Remove cached cargo-unkernel .ukram warm boot snapshots (and leftover temp files).
     Clean {
         /// Override the cache directory.
         #[arg(long, env = "CARGO_UNKERNEL_CACHE_DIR")]
@@ -1289,6 +1299,32 @@ mod tests {
         let err = parse_from_with_injected(["cargo-unkernel", "--cow", "--ro", "/tmp/app"], &[])
             .unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn relative_host_paths_resolve_against_the_given_base() {
+        let cmd = parse_from_with_injected(
+            [
+                "cargo-unkernel",
+                "--bundle",
+                "k.wasm",
+                "--cache-dir",
+                "cache",
+                "/tmp/app",
+            ],
+            &[],
+        )
+        .expect("parse relative paths");
+        let ParsedCommand::RunBinary { mut opts, .. } = cmd else {
+            panic!("expected RunBinary");
+        };
+        let base = std::env::temp_dir();
+        let absolute = base.join("elsewhere").join("d.erofs");
+        opts.vm.distro_file = Some(absolute.clone());
+        opts.vm.resolve_host_paths(&base);
+        assert_eq!(opts.vm.bundle, Some(base.join("k.wasm")));
+        assert_eq!(opts.vm.cache_dir, Some(base.join("cache")));
+        assert_eq!(opts.vm.distro_file, Some(absolute));
     }
 
     #[test]

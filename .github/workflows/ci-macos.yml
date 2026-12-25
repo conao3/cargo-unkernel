@@ -16,6 +16,7 @@ jobs:
   check-and-test:
     name: Test (macos-latest)
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Install the Rust toolchain
@@ -23,7 +24,7 @@ jobs:
       - name: Add the Rust target
         run: rustup target add aarch64-unknown-linux-musl
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Unit tests
         run: cargo test --locked
       - name: Build release binary

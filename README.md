@@ -56,7 +56,11 @@ cargo unkernel test --no-run
 ```
 
 The regular `--` still separates Cargo options from test or program arguments.
-Build-only `test --no-run` and `bench --no-run` do not start a guest session.
+Invocations that run no guest binary (`--no-run`, `nextest archive`) do not start
+a guest session.
+
+Relative host paths in `--mount`, `--bundle`, `--distro-file`, and `--cache-dir`
+refer to the directory where you run `cargo unkernel`, for every workspace member.
 
 ### Option 2: `.cargo/config.toml` Cargo runner
 
@@ -106,7 +110,7 @@ cargo unkernel doctor
 - `cargo unkernel warm [--distro alpine|debian|all|none]`: Pre-download artifacts and create `.ukram` snapshots.
 - `cargo unkernel cache status | clean`: Inspect or clean cached `.ukram` snapshots.
 - `cargo unkernel exec [OPTS] -- <CMD> [ARGS...]`: Run an ad-hoc command in the mounted workspace.
-- `cargo unkernel init [--write] [--glibc]`: Print or write `.cargo/config.toml` runner config.
+- `cargo unkernel init [--write] [--glibc]`: Print or append `.cargo/config.toml` runner config (`--force` replaces an existing file entirely).
 - `cargo unkernel doctor`: Diagnose targets, linkers, `$HOME` `.cwasm` key permissions, and cache state.
 
 ## Notes & Differences from Native Execution

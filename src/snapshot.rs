@@ -246,8 +246,7 @@ fn verify_snapshot_ownership(path: &Path) -> Result<()> {
 
 #[cfg(unix)]
 fn current_unix_uid() -> u32 {
-    // Read uid from `/proc/self/status` or stat a private temp file? Avoid extra deps:
-    // on Unix we can check the uid of `$HOME` or `/proc/self`, or call libc::geteuid via FFI.
+    // Direct FFI avoids a dependency on `libc` for a single call.
     unsafe extern "C" {
         fn geteuid() -> u32;
     }
@@ -742,8 +741,15 @@ pub fn clean_snapshots(cache_dir: Option<&Path>) -> Result<(usize, u64)> {
             && let Ok(meta) = entry.metadata()
             && meta.is_file()
         {
-            fs::remove_file(&path)
-                .with_context(|| format!("failed to remove snapshot {}", path.display()))?;
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                // A concurrent runner renamed or removed the file after it was listed.
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed to remove snapshot {}", path.display()));
+                }
+            }
             if name.ends_with(".ukram") {
                 removed_count += 1;
             }

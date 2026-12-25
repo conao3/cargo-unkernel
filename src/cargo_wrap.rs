@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 use anyhow::{Context, Result, anyhow, bail};
-use unkernel_rs::{MountSpec, VmConfig, default_cache_dir};
+use unkernel_rs::{VmConfig, default_cache_dir};
 
 use crate::cli::{CARGO_UNKERNEL_OPTS_ENV, CargoWrapKind, LinkerChoice, WrapperOptions};
 use crate::paths::canonicalize_best_effort;
+use crate::runner::parse_extra_mounts;
 use crate::session::{
     SESSION_ADDR_ENV, SESSION_TOKEN_ENV, SESSION_VERSION_ENV, SessionServerHandle,
     build_session_mounts,
@@ -23,6 +24,8 @@ const ZIG_GNU_GLIBC_VERSION: &str = "2.36";
 /// Ground-truth env vars exported by the wrapper for the invoked `cargo-unkernel` runner.
 pub const WORKSPACE_ROOT_ENV: &str = "CARGO_UNKERNEL_WORKSPACE_ROOT";
 pub const TARGET_DIR_ENV: &str = "CARGO_UNKERNEL_TARGET_DIR";
+/// Directory the wrapper was invoked from; relative host paths in runner options refer to it.
+pub const INVOCATION_DIR_ENV: &str = "CARGO_UNKERNEL_INVOCATION_DIR";
 
 #[derive(Debug, Clone)]
 struct CargoMetadataInfo {
@@ -147,7 +150,11 @@ fn has_cargo_option(args: &[String], flag: &str) -> bool {
         .any(|arg| arg == flag)
 }
 
-fn read_cargo_metadata(cargo_args: &[String], offline: bool) -> Option<CargoMetadataInfo> {
+fn read_cargo_metadata(
+    cargo_args: &[String],
+    offline: bool,
+    cwd: &Path,
+) -> Option<CargoMetadataInfo> {
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version", "1"]);
     if let Some(manifest) = extract_cargo_flag_value(cargo_args, "--manifest-path") {
@@ -168,7 +175,7 @@ fn read_cargo_metadata(cargo_args: &[String], offline: bool) -> Option<CargoMeta
     let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     let workspace_root = PathBuf::from(val.get("workspace_root")?.as_str()?);
     let target_directory = extract_cargo_flag_value(cargo_args, "--target-dir")
-        .map(PathBuf::from)
+        .map(|dir| cwd.join(dir))
         .unwrap_or_else(|| {
             PathBuf::from(
                 val.get("target_directory")
@@ -201,11 +208,42 @@ fn read_cargo_metadata(cargo_args: &[String], offline: bool) -> Option<CargoMeta
     })
 }
 
-fn user_configured_linker(target: &str, start_dir: &Path) -> bool {
-    let env_key = format!(
-        "CARGO_TARGET_{}_LINKER",
-        target.to_ascii_uppercase().replace('-', "_")
-    );
+/// Whether a TOML line opens the `[target.<triple>]` table, with a bare or quoted triple.
+fn is_target_table_header(line: &str, target: &str) -> bool {
+    line.split('#')
+        .next()
+        .and_then(|header| header.trim().strip_prefix('['))
+        .and_then(|header| header.strip_suffix(']'))
+        .and_then(|header| header.trim().split_once('.'))
+        .is_some_and(|(table, key)| {
+            let key = key.trim();
+            let unquoted = ['"', '\'']
+                .into_iter()
+                .find_map(|q| key.strip_prefix(q)?.strip_suffix(q))
+                .unwrap_or(key);
+            table.trim() == "target" && unquoted == target
+        })
+}
+
+fn config_defines_linker(contents: &str, target: &str) -> bool {
+    let mut in_section = false;
+    for raw in contents.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            in_section = is_target_table_header(line, target);
+        } else if in_section
+            && line
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "linker")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn user_configured_linker(target: &str, start_dir: &Path, cargo_home: Option<&Path>) -> bool {
+    let env_key = cargo_target_env_key(target, "LINKER");
     if std::env::var_os(&env_key).is_some_and(|v| !v.is_empty()) {
         return true;
     }
@@ -214,25 +252,23 @@ fn user_configured_linker(target: &str, start_dir: &Path) -> bool {
     {
         return true;
     }
-    let section = format!("[target.{target}]");
-    let quoted_section = format!("[target.\"{target}\"]");
-    for anc in start_dir.ancestors() {
-        for rel in [".cargo/config.toml", ".cargo/config"] {
-            let cfg_path = anc.join(rel);
-            if let Ok(contents) = fs::read_to_string(&cfg_path) {
-                let mut in_section = false;
-                for raw in contents.lines() {
-                    let line = raw.split('#').next().unwrap_or("").trim();
-                    if line.starts_with('[') {
-                        in_section = line == section || line == quoted_section;
-                    } else if in_section && line.starts_with("linker") && line.contains('=') {
-                        return true;
-                    }
-                }
-            }
-        }
+    start_dir
+        .ancestors()
+        .map(|dir| dir.join(".cargo"))
+        .chain(cargo_home.map(Path::to_path_buf))
+        .flat_map(|dir| [dir.join("config.toml"), dir.join("config")])
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .any(|contents| config_defines_linker(&contents, target))
+}
+
+/// Cargo home directory: `$CARGO_HOME`, or `.cargo` in the user's home directory.
+fn cargo_home_dir(cwd: &Path) -> Option<PathBuf> {
+    let non_empty = |key| std::env::var_os(key).filter(|value| !value.is_empty());
+    if let Some(dir) = non_empty("CARGO_HOME") {
+        return Some(cwd.join(dir));
     }
-    false
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    non_empty(home).map(|dir| PathBuf::from(dir).join(".cargo"))
 }
 
 fn ensure_zig_cc_shim(cache_dir: &Path, zig_target: &str) -> Result<PathBuf> {
@@ -298,7 +334,9 @@ fn resolve_linker(
         });
     }
 
-    if choice == LinkerChoice::Auto && user_configured_linker(target, cwd) {
+    if choice == LinkerChoice::Auto
+        && user_configured_linker(target, cwd, cargo_home_dir(cwd).as_deref())
+    {
         return Ok(ResolvedLinker {
             linker_path: None,
             cc_path: None,
@@ -548,9 +586,19 @@ fn wrapper_exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
+/// Whether this invocation never executes a guest binary and so needs no session VM.
 fn is_build_only(kind: CargoWrapKind, cargo_args: &[String]) -> bool {
-    matches!(kind, CargoWrapKind::Test | CargoWrapKind::Bench)
-        && has_cargo_option(cargo_args, "--no-run")
+    match kind {
+        CargoWrapKind::Build => true,
+        CargoWrapKind::Run => false,
+        CargoWrapKind::Test | CargoWrapKind::Bench => has_cargo_option(cargo_args, "--no-run"),
+        CargoWrapKind::Nextest => {
+            has_cargo_option(cargo_args, "--no-run")
+                || cargo_args.first().is_some_and(|sub| {
+                    matches!(sub.as_str(), "archive" | "show-config" | "self" | "debug")
+                })
+        }
+    }
 }
 
 /// Execute `cargo unkernel test | run | build | bench | nextest`.
@@ -573,6 +621,9 @@ pub fn run_cargo_wrapper(
     }
 
     let cwd = std::env::current_dir().context("failed to read current working directory")?;
+    let mut opts = opts.clone();
+    opts.run.vm.resolve_host_paths(&cwd);
+    let opts = &opts;
     let explicit_target = extract_cargo_flag_value(cargo_args, "--target");
     let target = explicit_target
         .clone()
@@ -598,7 +649,7 @@ pub fn run_cargo_wrapper(
         );
     }
 
-    let meta = read_cargo_metadata(cargo_args, opts.run.vm.offline);
+    let meta = read_cargo_metadata(cargo_args, opts.run.vm.offline, &cwd);
     let cache_dir = opts
         .run
         .vm
@@ -651,12 +702,7 @@ pub fn run_cargo_wrapper(
         } else {
             Some(opts.run.vm.distro.clone())
         };
-        let extra_mounts: Vec<MountSpec> = opts
-            .run
-            .mounts
-            .iter()
-            .map(|s| MountSpec::parse(s).map_err(|e| anyhow!("{e:#}")))
-            .collect::<Result<_>>()?;
+        let extra_mounts = parse_extra_mounts(&opts.run.mounts, &cwd)?;
         let mirror = cfg!(unix) && !opts.run.no_mirror_paths;
         let ws_canon = canonicalize_best_effort(&m.workspace_root);
         let ws_logical = (m.workspace_root != ws_canon).then_some(m.workspace_root.as_path());
@@ -780,6 +826,8 @@ pub fn run_cargo_wrapper(
         cmd.env(cc_env, cc_path);
     }
 
+    cmd.env(INVOCATION_DIR_ENV, &cwd);
+
     // Export ground-truth workspace root & target directory from `cargo metadata`.
     if let Some(ref m) = meta {
         cmd.env(WORKSPACE_ROOT_ENV, &m.workspace_root);
@@ -844,14 +892,17 @@ pub fn run_init(write: bool, force: bool, glibc: bool) -> Result<i32> {
     let cfg_path = cfg_dir.join("config.toml");
     if cfg_path.exists() && !force {
         let existing = fs::read_to_string(&cfg_path)?;
-        let header = if glibc {
-            format!("[target.{DEFAULT_GNU_TARGET}]")
+        let target = if glibc {
+            DEFAULT_GNU_TARGET
         } else {
-            format!("[target.{DEFAULT_MUSL_TARGET}]")
+            DEFAULT_MUSL_TARGET
         };
-        if existing.contains(&header) {
+        if existing
+            .lines()
+            .any(|line| is_target_table_header(line, target))
+        {
             bail!(
-                "{} already defines {header}; pass --force to overwrite",
+                "{} already defines [target.{target}]; edit it by hand, or pass --force to replace the entire file",
                 cfg_path.display()
             );
         }
@@ -980,6 +1031,62 @@ mod tests {
         assert!(!is_build_only(CargoWrapKind::Test, &args));
         assert!(is_build_only(CargoWrapKind::Test, &["--no-run".into()]));
         assert!(is_build_only(CargoWrapKind::Bench, &["--no-run".into()]));
+    }
+
+    #[test]
+    fn nextest_commands_without_test_execution_are_build_only() {
+        let build_only = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            is_build_only(CargoWrapKind::Nextest, &args)
+        };
+        assert!(build_only(&["archive", "--archive-file", "a.tar.zst"]));
+        assert!(build_only(&["show-config", "version"]));
+        assert!(build_only(&["run", "--no-run"]));
+        // Listing tests executes every test binary with `--list`.
+        assert!(!build_only(&["list"]));
+        assert!(!build_only(&["run"]));
+        assert!(!build_only(&["--lib"]));
+        assert!(!build_only(&["run", "--", "--no-run"]));
+    }
+
+    #[test]
+    fn linker_config_detection_accepts_every_header_spelling() {
+        for header in [
+            "[target.aarch64-unknown-linux-musl]",
+            "[target.\"aarch64-unknown-linux-musl\"] # comment",
+            "[ target.'aarch64-unknown-linux-musl' ]",
+        ] {
+            let config = format!("[build]\njobs = 1\n{header}\nlinker = \"my-ld\"\n");
+            assert!(
+                config_defines_linker(&config, DEFAULT_MUSL_TARGET),
+                "{header}"
+            );
+            assert!(
+                !config_defines_linker(&config, DEFAULT_GNU_TARGET),
+                "{header}"
+            );
+        }
+        let commented = format!("# [target.{DEFAULT_MUSL_TARGET}]\n[build]\nlinker = \"my-ld\"\n");
+        assert!(!config_defines_linker(&commented, DEFAULT_MUSL_TARGET));
+        let runner_only = format!("[target.{DEFAULT_MUSL_TARGET}]\nrunner = \"r\"\n");
+        assert!(!config_defines_linker(&runner_only, DEFAULT_MUSL_TARGET));
+    }
+
+    #[test]
+    fn linker_in_cargo_home_config_is_respected() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let cargo_home = dir.path().join("cargo-home");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&cargo_home).unwrap();
+        // A triple of its own keeps linker settings on the test host out of the result.
+        let target = "aarch64-example-linux-musl";
+        fs::write(
+            cargo_home.join("config.toml"),
+            format!("[target.{target}]\nlinker = \"my-ld\"\n"),
+        )
+        .unwrap();
+        assert!(user_configured_linker(target, &project, Some(&cargo_home)));
     }
 
     #[cfg(unix)]

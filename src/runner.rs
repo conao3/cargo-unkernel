@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -7,7 +8,7 @@ use unkernel_rs::{
     ExecOptions, MountSpec, NetConfig, Vm, VmConfig, WorkspaceDiff, default_cache_dir,
 };
 
-use crate::cargo_wrap::{TARGET_DIR_ENV, WORKSPACE_ROOT_ENV};
+use crate::cargo_wrap::{INVOCATION_DIR_ENV, TARGET_DIR_ENV, WORKSPACE_ROOT_ENV};
 use crate::cli::{CacheAction, RunOptions, VmArgs};
 use crate::elf::{check_distro_compatibility, inspect_binary, resolve_auto_distro};
 use crate::env::{EnvPolicy, build_guest_env, collect_host_env_lossless};
@@ -91,11 +92,13 @@ fn build_vm_config(
     }
 }
 
-fn parse_extra_mounts(specs: &[String]) -> Result<Vec<MountSpec>> {
+/// Parse `--mount` specs, resolving relative host directories against `base`.
+pub(crate) fn parse_extra_mounts(specs: &[String], base: &Path) -> Result<Vec<MountSpec>> {
     let mut out = Vec::with_capacity(specs.len());
     for spec in specs {
-        let parsed =
+        let mut parsed =
             MountSpec::parse(spec).map_err(|e| anyhow!("invalid --mount spec {spec:?}: {e:#}"))?;
+        parsed.host_path = base.join(&parsed.host_path);
         out.push(parsed);
     }
     Ok(out)
@@ -241,9 +244,25 @@ fn log_verbose_summary(
     }
 }
 
+/// Directory that relative host paths in runner options refer to.
+///
+/// Cargo starts test binaries in their package directory, so the wrapper exports the directory
+/// it was invoked from. Without a wrapper, relative paths refer to the current directory.
+fn option_base_dir(invocation_dir: Option<OsString>, host_cwd: &Path) -> PathBuf {
+    invocation_dir
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| host_cwd.to_path_buf())
+}
+
 /// Execute a compiled Linux binary inside `unkernel` (Cargo runner entry point).
 pub fn run_binary(opts: &RunOptions, binary: &Path, args: &[String]) -> Result<i32> {
     let t_total = Instant::now();
+    let host_cwd = std::env::current_dir().context("failed to read current working directory")?;
+    let option_base = option_base_dir(std::env::var_os(INVOCATION_DIR_ENV), &host_cwd);
+    let mut opts = opts.clone();
+    opts.vm.resolve_host_paths(&option_base);
+    let opts = &opts;
 
     let resolved_distro: Option<String> = if opts.vm.distro_file.is_some() {
         if !opts.skip_elf_check {
@@ -273,7 +292,6 @@ pub fn run_binary(opts: &RunOptions, binary: &Path, args: &[String]) -> Result<i
         Some(opts.vm.distro.clone())
     };
 
-    let host_cwd = std::env::current_dir().context("failed to read current working directory")?;
     let hints = PathHints {
         manifest_dir: std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from),
         workspace_root: std::env::var_os(WORKSPACE_ROOT_ENV).map(PathBuf::from),
@@ -283,7 +301,7 @@ pub fn run_binary(opts: &RunOptions, binary: &Path, args: &[String]) -> Result<i
         target_tmpdir: std::env::var_os("CARGO_TARGET_TMPDIR").map(PathBuf::from),
         logical_cwd: std::env::var_os("PWD").map(PathBuf::from),
     };
-    let extra_mounts = parse_extra_mounts(&opts.mounts)?;
+    let extra_mounts = parse_extra_mounts(&opts.mounts, &option_base)?;
     let mirror_host_paths = cfg!(unix) && !opts.no_mirror_paths;
 
     let mount_plan = plan_mounts(
@@ -303,7 +321,7 @@ pub fn run_exec(opts: &RunOptions, program: &str, args: &[String]) -> Result<i32
     let t_total = Instant::now();
     let host_cwd = std::env::current_dir().context("failed to read current working directory")?;
     let logical_cwd = std::env::var_os("PWD").map(PathBuf::from);
-    let extra_mounts = parse_extra_mounts(&opts.mounts)?;
+    let extra_mounts = parse_extra_mounts(&opts.mounts, &host_cwd)?;
     let mirror_host_paths = cfg!(unix) && !opts.no_mirror_paths;
 
     let resolved_distro = if opts.vm.distro_file.is_some() || opts.vm.distro == "none" {
@@ -672,6 +690,21 @@ pub fn run_cache(action: &CacheAction) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_mounts_resolve_against_the_invocation_directory() {
+        let root = std::env::temp_dir();
+        let package = root.join("member");
+        let base = option_base_dir(Some(root.clone().into_os_string()), &package);
+        assert_eq!(base, root);
+        assert_eq!(option_base_dir(None, &package), package);
+        assert_eq!(option_base_dir(Some("relative".into()), &package), package);
+
+        let mounts = parse_extra_mounts(&["data:/data:ro".to_string()], &base).unwrap();
+        assert_eq!(mounts[0].host_path, root.join("data"));
+        assert_eq!(mounts[0].guest_path, "/data");
+        assert!(mounts[0].read_only);
+    }
 
     #[test]
     fn non_unix_staging_rewrites_cargo_and_nextest_bin_exe_and_preserves_args() {

@@ -158,7 +158,7 @@ mod transport {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
 
-    use anyhow::{Context, Result, bail};
+    use anyhow::{Context, Result, anyhow, bail};
 
     use super::generate_random_hex;
 
@@ -180,24 +180,47 @@ mod transport {
         unsafe { geteuid() }
     }
 
-    fn pick_short_sock_dir(cache_root: &Path, dir_name: &str) -> PathBuf {
-        let primary_parent = std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| cache_root.to_path_buf());
-        let primary_dir = primary_parent.join(dir_name);
-        let primary_sock = primary_dir.join("s.sock");
-        if primary_sock.as_os_str().len() <= MAX_UNIX_SOCK_PATH_BYTES {
-            return primary_dir;
-        }
-        PathBuf::from("/tmp").join(dir_name)
+    /// Socket directories to try in order, skipping those whose socket path would be too long.
+    fn sock_dir_candidates(
+        runtime_dir: Option<PathBuf>,
+        cache_root: &Path,
+        dir_name: &str,
+    ) -> Vec<PathBuf> {
+        [
+            runtime_dir.filter(|dir| dir.is_absolute()),
+            Some(cache_root.to_path_buf()),
+            Some(PathBuf::from("/tmp")),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|parent| parent.join(dir_name))
+        .filter(|dir| dir.join("s.sock").as_os_str().len() <= MAX_UNIX_SOCK_PATH_BYTES)
+        .collect()
     }
 
     pub fn bind(cache_root: &Path) -> Result<Listener> {
+        bind_in(
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            cache_root,
+        )
+    }
+
+    /// Bind in the first usable directory. `XDG_RUNTIME_DIR` can name a missing directory or
+    /// one owned by another user (for example under `su` or in a container).
+    fn bind_in(runtime_dir: Option<PathBuf>, cache_root: &Path) -> Result<Listener> {
         let rand_suffix = generate_random_hex(4)?;
         let dir_name = format!("cu-{}-{rand_suffix}", std::process::id());
-        let sock_dir = pick_short_sock_dir(cache_root, &dir_name);
+        let mut last_err = None;
+        for sock_dir in sock_dir_candidates(runtime_dir, cache_root, &dir_name) {
+            match bind_at(sock_dir) {
+                Ok(listener) => return Ok(listener),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("no usable session socket directory")))
+    }
 
+    fn bind_at(sock_dir: PathBuf) -> Result<Listener> {
         fs::create_dir_all(&sock_dir)
             .with_context(|| format!("create session dir {}", sock_dir.display()))?;
         fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700))
@@ -244,6 +267,35 @@ mod transport {
 
     pub fn connect(addr: &str) -> io::Result<Stream> {
         UnixStream::connect(addr)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn unusable_runtime_dir_falls_back_to_the_cache_root() {
+            let dir = tempfile::Builder::new()
+                .prefix("cu")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let not_a_dir = dir.path().join("file");
+            fs::write(&not_a_dir, b"").unwrap();
+            let cache_root = dir.path().join("cache");
+
+            let listener = bind_in(Some(not_a_dir), &cache_root).unwrap();
+            assert!(Path::new(listener.addr()).starts_with(&cache_root));
+            assert!(connect(listener.addr()).is_ok());
+        }
+
+        #[test]
+        fn overlong_and_relative_socket_directories_are_skipped() {
+            let long = PathBuf::from("/").join("x".repeat(MAX_UNIX_SOCK_PATH_BYTES));
+            assert_eq!(
+                sock_dir_candidates(Some("relative".into()), &long, "cu-1"),
+                [PathBuf::from("/tmp/cu-1")]
+            );
+        }
     }
 }
 
@@ -902,6 +954,11 @@ pub fn try_run_via_session(req: &SessionClientRequest<'_>) -> Result<Option<i32>
                         resp.mode, resp.exec_ms, resp.code
                     );
                 }
+                if let Some(limit) = req.timeout_ms
+                    && exceeded_timeout(&resp, limit)
+                {
+                    eprintln!("cargo-unkernel: guest process timed out after {limit} ms");
+                }
                 return Ok(Some(resp.code));
             }
             Ok(Some((TAG_ERROR, payload))) => {
@@ -917,6 +974,11 @@ pub fn try_run_via_session(req: &SessionClientRequest<'_>) -> Result<Option<i32>
             }
         }
     }
+}
+
+/// A guest process may itself exit with 124, so the elapsed time must also reach the limit.
+fn exceeded_timeout(resp: &ExitResponse, limit_ms: u64) -> bool {
+    resp.code == 124 && resp.exec_ms >= limit_ms
 }
 
 /// Build the base mounts for a session server from workspace root (both canonical and optional
@@ -1002,4 +1064,42 @@ pub fn build_session_mounts(
 
     mounts.extend(extra_mounts.iter().cloned());
     mounts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_is_distinguished_from_a_guest_exit_code_of_124() {
+        let resp = |code, exec_ms| ExitResponse {
+            code,
+            exec_ms,
+            mode: "session-shared".into(),
+        };
+        assert!(exceeded_timeout(&resp(124, 3000), 3000));
+        assert!(!exceeded_timeout(&resp(124, 10), 3000));
+        assert!(!exceeded_timeout(&resp(0, 3001), 3000));
+    }
+
+    #[test]
+    fn frames_round_trip_and_oversized_frames_are_rejected() {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, TAG_STDOUT, b"hello").unwrap();
+        write_frame(&mut wire, TAG_STDIN_EOF, &[]).unwrap();
+        let mut reader = wire.as_slice();
+        assert_eq!(
+            read_frame(&mut reader).unwrap(),
+            Some((TAG_STDOUT, b"hello".to_vec()))
+        );
+        assert_eq!(
+            read_frame(&mut reader).unwrap(),
+            Some((TAG_STDIN_EOF, Vec::new()))
+        );
+        assert_eq!(read_frame(&mut reader).unwrap(), None);
+
+        let mut oversized = vec![TAG_HELLO];
+        oversized.extend_from_slice(&(MAX_FRAME_BYTES as u32 + 1).to_le_bytes());
+        assert!(read_frame(&mut oversized.as_slice()).is_err());
+    }
 }
