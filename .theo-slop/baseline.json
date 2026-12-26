@@ -1,0 +1,91 @@
+{
+  "base": "76864a546cb54572f0d62541c42180974eb1a248",
+  "environment": "Codex Cloud Linux x86_64, Rust 1.100.1, CPU quota 4",
+  "command": "cargo test --locked",
+  "initial_build_and_test_seconds": 87.082,
+  "initial_exit": 0,
+  "warm_wall_ns": [
+    458629638,
+    465990408,
+    421862090,
+    362436653,
+    340312613,
+    348592020,
+    317900392,
+    530427016,
+    456897555,
+    430759861
+  ],
+  "median_warm_ms": 426.3109755,
+  "successful_warm_runs": 10,
+  "each_run": {
+    "library_passed": 45,
+    "cli_passed": 4,
+    "failed": 0,
+    "ignored": 0
+  },
+  "observed_flakes": [],
+  "scope": "Root crate on Linux. Separate guest example and non-Unix code reviewed statically.",
+  "sources": {
+    "examples/linux-e2e/src/lib.rs": {
+      "lines": 188,
+      "test_attributes": 6
+    },
+    "examples/linux-e2e/src/main.rs": {
+      "lines": 56,
+      "test_attributes": 0
+    },
+    "examples/linux-e2e/tests/integration.rs": {
+      "lines": 75,
+      "test_attributes": 3
+    },
+    "src/cargo_wrap.rs": {
+      "lines": 1139,
+      "test_attributes": 8
+    },
+    "src/cli.rs": {
+      "lines": 1377,
+      "test_attributes": 11
+    },
+    "src/elf.rs": {
+      "lines": 306,
+      "test_attributes": 6
+    },
+    "src/env.rs": {
+      "lines": 338,
+      "test_attributes": 2
+    },
+    "src/kwtty_client.rs": {
+      "lines": 394,
+      "test_attributes": 2
+    },
+    "src/lib.rs": {
+      "lines": 9,
+      "test_attributes": 0
+    },
+    "src/main.rs": {
+      "lines": 72,
+      "test_attributes": 0
+    },
+    "src/paths.rs": {
+      "lines": 941,
+      "test_attributes": 6
+    },
+    "src/runner.rs": {
+      "lines": 765,
+      "test_attributes": 2
+    },
+    "src/session.rs": {
+      "lines": 1105,
+      "test_attributes": 4
+    },
+    "src/snapshot.rs": {
+      "lines": 819,
+      "test_attributes": 4
+    },
+    "tests/cli.rs": {
+      "lines": 71,
+      "test_attributes": 4
+    }
+  }
+}

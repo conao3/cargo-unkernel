@@ -1,0 +1,336 @@
+cargo_unkernel | 0.1.2 | 76864a546cb54572f0d62541c42180974eb1a248
+Public source declarations. Types use module-local names. Macro expansions omitted.
+CLI: cargo-unkernel [OPTIONS] BINARY [ARGS...] or cargo unkernel COMMAND
+Commands: test run build bench nextest runner warm (fetch) cache (status, clean) exec init doctor help
+Wrapper boundary: --cargo-args
+
+[cargo_unkernel::cargo_wrap]
+pub const DEFAULT_MUSL_TARGET: &str = "aarch64-unknown-linux-musl";
+pub const DEFAULT_GNU_TARGET: &str = "aarch64-unknown-linux-gnu";
+pub const WORKSPACE_ROOT_ENV: &str = "CARGO_UNKERNEL_WORKSPACE_ROOT";
+pub const TARGET_DIR_ENV: &str = "CARGO_UNKERNEL_TARGET_DIR";
+pub const INVOCATION_DIR_ENV: &str = "CARGO_UNKERNEL_INVOCATION_DIR";
+pub fn run_cargo_wrapper( kind: CargoWrapKind, opts: &WrapperOptions, forwarded_runner_args: &[String], cargo_args: &[String], ) -> Result<i32>
+pub fn run_init(write: bool, force: bool, glibc: bool) -> Result<i32>
+pub fn run_doctor(cache_dir: Option<&Path>) -> Result<i32>
+
+[cargo_unkernel::cli]
+pub const CARGO_UNKERNEL_OPTS_ENV: &str = "CARGO_UNKERNEL_OPTS";
+pub const DEFAULT_MEM_MIB: u32 = 256;
+pub const DEFAULT_DEBIAN_MEM_MIB: u32 = 384;
+pub enum MountMode {
+    Rw,
+    Cow,
+    Ro,
+}
+MountMode::as_str(self) -> &'static str
+pub enum LinkerChoice {
+    Auto,
+    Zig,
+    Lld,
+    Gcc,
+    None,
+}
+pub enum SessionIsolation {
+    Session,
+    Binary,
+}
+pub struct VmArgs {
+    pub mem: Option<u32>,
+    pub cpus: u32,
+    pub distro: String,
+    pub distro_file: Option<PathBuf>,
+    pub bundle: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub unkernel_version: String,
+    pub offline: bool,
+    pub rebuild_cache: bool,
+    pub no_disk_cache: bool,
+    pub no_jit: bool,
+    pub no_snapshot: bool,
+    pub rebuild_snapshot: bool,
+    pub net: bool,
+    pub allow_hosts: Vec<String>,
+    pub allow_lan: bool,
+    pub timeout_ms: Option<u64>,
+    pub sandbox: bool,
+    pub require_sandbox: bool,
+    pub console: bool,
+    pub verbose: bool,
+}
+VmArgs::resolve_host_paths(&mut self, base: &Path)
+VmArgs::effective_mem(&self, resolved_distro: Option<&str>) -> u32
+pub struct RunOptions {
+    pub vm: VmArgs,
+    pub mount_mode: MountMode,
+    pub cow: bool,
+    pub ro: bool,
+    pub rw: bool,
+    pub mounts: Vec<String>,
+    pub show_diff: bool,
+    pub commit_cow: bool,
+    pub no_mirror_paths: bool,
+    pub env: Vec<String>,
+    pub env_pass: Vec<String>,
+    pub pass_all_env: bool,
+    pub cwd: Option<String>,
+    pub user: Option<String>,
+    pub skip_elf_check: bool,
+    pub resolved_mount_mode: Option<MountMode>,
+}
+RunOptions::effective_mount_mode(&self) -> MountMode
+RunOptions::validate(&self) -> Result<(), clap::Error>
+pub struct WrapperOptions {
+    pub run: RunOptions,
+    pub target: Option<String>,
+    pub glibc: bool,
+    pub linker: LinkerChoice,
+    pub no_session: bool,
+    pub isolation: SessionIsolation,
+}
+pub enum CargoWrapKind {
+    Test,
+    Run,
+    Build,
+    Bench,
+    Nextest,
+}
+CargoWrapKind::as_str(self) -> &'static str
+pub struct TopCli {
+    pub command: TopCommand,
+}
+pub enum TopCommand {
+    Test {
+        opts: WrapperOptions,
+        cargo_args: Vec<String>,
+    },
+    Run {
+        opts: WrapperOptions,
+        cargo_args: Vec<String>,
+    },
+    Build {
+        opts: WrapperOptions,
+        cargo_args: Vec<String>,
+    },
+    Bench {
+        opts: WrapperOptions,
+        cargo_args: Vec<String>,
+    },
+    Nextest {
+        opts: WrapperOptions,
+        cargo_args: Vec<String>,
+    },
+    Runner {
+        opts: RunOptions,
+        binary: PathBuf,
+        args: Vec<String>,
+    },
+    Warm {
+        vm: VmArgs,
+    },
+    Cache {
+        action: CacheAction,
+    },
+    Exec {
+        opts: RunOptions,
+        cmd: Vec<String>,
+    },
+    Init {
+        write: bool,
+        force: bool,
+        glibc: bool,
+    },
+    Doctor {
+        cache_dir: Option<PathBuf>,
+    },
+}
+pub enum CacheAction {
+    Status {
+        cache_dir: Option<PathBuf>,
+    },
+    Clean {
+        cache_dir: Option<PathBuf>,
+    },
+}
+pub enum ParsedCommand {
+    RunBinary {
+        opts: Box<RunOptions>,
+        binary: PathBuf,
+        args: Vec<String>,
+    },
+    CargoWrap {
+        kind: CargoWrapKind,
+        opts: Box<WrapperOptions>,
+        forwarded_runner_args: Vec<String>,
+        cargo_args: Vec<String>,
+    },
+    Warm(Box<VmArgs>),
+    Cache(CacheAction),
+    Exec {
+        opts: Box<RunOptions>,
+        program: String,
+        args: Vec<String>,
+    },
+    Init {
+        write: bool,
+        force: bool,
+        glibc: bool,
+    },
+    Doctor {
+        cache_dir: Option<PathBuf>,
+    },
+}
+pub fn parse_from<I, T>(iter: I) -> Result<ParsedCommand, clap::Error> where I: IntoIterator<Item = T>, T: Into<String>,
+pub fn parse_from_with_injected<I, T>( iter: I, injected_runner_opts: &[String], ) -> Result<ParsedCommand, clap::Error> where I: IntoIterator<Item = T>, T: Into<String>,
+
+[cargo_unkernel::elf]
+pub enum BinaryKind {
+    ElfAarch64 {
+        interpreter: Option<String>,
+    },
+    Script,
+}
+pub fn inspect_binary(path: &Path) -> Result<BinaryKind>
+pub fn resolve_auto_distro(kind: &BinaryKind) -> Result<&'static str>
+pub fn check_distro_compatibility(kind: &BinaryKind, distro: &str) -> Option<String>
+
+[cargo_unkernel::env]
+pub struct EnvPolicy {
+    pub explicit: Vec<String>,
+    pub pass_patterns: Vec<String>,
+    pub pass_all: bool,
+}
+pub fn collect_host_env_lossless(verbose: bool) -> Vec<(String, String)>
+pub fn build_guest_env<I>( host_env: I, mount_plan: &MountPlan, policy: &EnvPolicy, ) -> Result<BTreeMap<String, String>> where I: IntoIterator<Item = (String, String)>,
+
+[cargo_unkernel::kwtty_client]
+pub enum StdinEvent {
+    Data(Vec<u8>),
+    Eof,
+    Signal(String),
+    Disconnect,
+}
+pub fn run_exec_streaming<FOut, FErr>( vm: &Vm, opts: &ExecOptions, stdin_rx: mpsc::Receiver<StdinEvent>, exec_timeout: Option<Duration>, mut on_stdout: FOut, mut on_stderr: FErr, ) -> Result<i32> where FOut: FnMut(&[u8]) -> Result<()>, FErr: FnMut(&[u8]) -> Result<()>,
+
+[cargo_unkernel]
+pub mod cargo_wrap;
+pub mod cli;
+pub mod elf;
+pub mod env;
+pub mod kwtty_client;
+pub mod paths;
+pub mod runner;
+pub mod session;
+pub mod snapshot;
+
+[cargo_unkernel::paths]
+pub struct PathHints {
+    pub manifest_dir: Option<PathBuf>,
+    pub workspace_root: Option<PathBuf>,
+    pub target_dir: Option<PathBuf>,
+    pub target_tmpdir: Option<PathBuf>,
+    pub logical_cwd: Option<PathBuf>,
+}
+pub struct MountPlan {
+    pub mounts: Vec<MountSpec>,
+    pub guest_binary: String,
+    pub guest_cwd: String,
+    pub notes: Vec<String>,
+}
+MountPlan::translate_host_path(&self, host_path: &Path) -> Option<String>
+MountPlan::mappings(&self) -> &[(PathBuf, String)]
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf
+pub fn canonicalize_best_effort(path: &Path) -> PathBuf
+pub fn is_dangerous_auto_mount(dir: &Path) -> bool
+pub fn find_workspace_root(start: &Path) -> PathBuf
+pub fn safe_mirror_guest_path(host_dir: &Path) -> Option<String>
+pub fn plan_mounts( binary_host: &Path, cwd_host: &Path, hints: &PathHints, workspace_mode: MountMode, extra_mounts: &[MountSpec], mirror_host_paths: bool, ) -> Result<MountPlan>
+pub fn plan_exec_mounts( cwd_host: &Path, logical_cwd: Option<&Path>, workspace_mode: MountMode, extra_mounts: &[MountSpec], mirror_host_paths: bool, ) -> Result<MountPlan>
+
+[cargo_unkernel::runner]
+pub fn run_binary(opts: &RunOptions, binary: &Path, args: &[String]) -> Result<i32>
+pub fn run_exec(opts: &RunOptions, program: &str, args: &[String]) -> Result<i32>
+pub fn run_warm(vm: &VmArgs) -> Result<i32>
+pub fn run_cache(action: &CacheAction) -> Result<i32>
+
+[cargo_unkernel::session]
+pub const SESSION_ADDR_ENV: &str = "CARGO_UNKERNEL_SESSION_ADDR";
+pub const SESSION_TOKEN_ENV: &str = "CARGO_UNKERNEL_SESSION_TOKEN";
+pub const SESSION_VERSION_ENV: &str = "CARGO_UNKERNEL_SESSION_VERSION";
+pub struct SessionServerHandle {
+    pub addr: String,
+    pub token: String,
+    pub version: String,
+}
+SessionServerHandle::start( base_cfg: VmConfig, mount_mode: MountMode, isolation: SessionIsolation, snap_opts: SnapshotOptions, ) -> Result<Self>
+SessionServerHandle::shutdown(mut self)
+impl Drop for SessionServerHandle
+pub struct SessionClientRequest<'a> {
+    pub distro: &'a str,
+    pub mount_mode: MountMode,
+    pub memory_mib: u32,
+    pub cpus: u32,
+    pub distro_file: Option<&'a Path>,
+    pub bundle_file: Option<&'a Path>,
+    pub mount_plan: &'a MountPlan,
+    pub program: &'a str,
+    pub args: &'a [String],
+    pub cwd: &'a str,
+    pub user: Option<&'a str>,
+    pub env: &'a BTreeMap<String, String>,
+    pub timeout_ms: Option<u64>,
+    pub verbose: bool,
+}
+pub fn try_run_via_session(req: &SessionClientRequest<'_>) -> Result<Option<i32>>
+pub fn build_session_mounts( workspace_canon: &Path, workspace_logical: Option<&Path>, target_dir_canon: &Path, target_triple: &str, workspace_mode: MountMode, extra_mounts: &[MountSpec], mirror_host_paths: bool, ) -> Vec<MountSpec>
+
+[cargo_unkernel::snapshot]
+pub struct SnapshotOptions {
+    pub enabled: bool,
+    pub rebuild: bool,
+    pub verbose: bool,
+}
+pub enum BootOrigin {
+    RestoredSnapshot {
+        path: PathBuf,
+        load_ms: u64,
+        module_load_ms: u64,
+        from_cwasm_cache: bool,
+        restore_ms: u64,
+        residual_ms: u64,
+    },
+    ColdBootCreatedSnapshot {
+        path: PathBuf,
+        boot_ms: u64,
+        from_cwasm_cache: bool,
+        snapshot_ms: u64,
+        mount_ms: u64,
+        snapshot_bytes: u64,
+        saved: bool,
+    },
+    ColdBootDirect {
+        boot_ms: u64,
+        from_cwasm_cache: bool,
+        reason: &'static str,
+    },
+}
+pub struct CachedSnapshotInfo {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+pub fn snapshot_cache_dir(cache_dir: Option<&Path>) -> PathBuf
+pub fn can_use_snapshot(cfg: &VmConfig, enabled: bool) -> Result<(), &'static str>
+pub fn snapshot_path_for(cfg: &VmConfig) -> Result<PathBuf>
+pub fn make_clean_base_config(cfg: &VmConfig) -> VmConfig
+pub fn attach_mounts_dynamically(vm: &Vm, cfg: &VmConfig) -> Result<()>
+pub fn load_or_create_base_snapshot( cfg: &VmConfig, opts: SnapshotOptions, ) -> Result<(RamSnapshot, PathBuf, bool)>
+pub fn boot_or_restore(cfg: VmConfig, opts: SnapshotOptions) -> Result<(Vm, BootOrigin)>
+pub fn warm_cache( cfg: VmConfig, create_snapshot: bool, rebuild_snapshot: bool, ) -> Result<WarmReport>
+pub struct WarmReport {
+    pub snapshot_path: Option<PathBuf>,
+    pub snapshot_bytes: Option<u64>,
+    pub reused_snapshot: bool,
+    pub elapsed_ms: u64,
+}
+pub fn list_snapshots(cache_dir: Option<&Path>) -> Result<Vec<CachedSnapshotInfo>>
+pub fn clean_snapshots(cache_dir: Option<&Path>) -> Result<(usize, u64)>
